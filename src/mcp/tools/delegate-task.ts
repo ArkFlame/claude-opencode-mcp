@@ -12,9 +12,13 @@ import {
   validateForbid,
   validateReadPaths,
 } from "../../runs/brief.js";
+import { favouritesPath, readFavourites } from "../../runs/favourites.js";
 import { DEFAULT_QUEUE_TTL_MS, slotsView, summaryLine } from "../../runs/manager.js";
-import { listModels, resolveRunModel } from "../../runs/models.js";
-import { assertModelId, assertRunName } from "../../runs/names.js";
+import { listModels } from "../../runs/models.js";
+import { assertRunName } from "../../runs/names.js";
+import { chooseProbed, cliProbe } from "../../runs/probe.js";
+import { chooseModel } from "../../runs/routing.js";
+import { SELECTOR_SYNTAX } from "../../runs/selector.js";
 import { runDetail, runRow } from "../../runs/view.js";
 import { assertInsideRoots, defaultAllowedRoot, git, repoRootOf } from "../../runs/worktree.js";
 import { assertDiskFree, opencodeDataDir } from "../../util/disk.js";
@@ -89,7 +93,15 @@ export function registerDelegateTask(server: McpServer, ctx: AppContext): void {
           .max(200)
           .optional()
           .describe(
-            "Model as provider/model. Unknown models fall back to the configured default; see list_models.",
+            `Model selector. Omit it (or pass "auto") to use the first healthy favourite (see list_models). ${SELECTOR_SYNTAX} An unlisted model is routed to a favourite with a note.`,
+          ),
+        provider: z
+          .string()
+          .min(1)
+          .max(200)
+          .optional()
+          .describe(
+            'Provider for a partial model name, e.g. provider "commandcode" with model "deepseek". Ambiguous or unknown matches are errors listing the candidates.',
           ),
         read_paths: z
           .array(z.string().max(4_096))
@@ -191,6 +203,7 @@ async function delegate(
     cwd?: string | undefined;
     agent?: string | undefined;
     model?: string | undefined;
+    provider?: string | undefined;
     read_paths?: string[] | undefined;
     header?: boolean | undefined;
     allow_shared_cwd?: boolean | undefined;
@@ -235,9 +248,24 @@ async function delegate(
   });
 
   const requestedModel = args.model?.trim() || null;
-  if (requestedModel) assertModelId(requestedModel);
   const listed = await listModels(settings.binary);
-  const resolved = resolveRunModel(requestedModel, settings.model, listed);
+  const prefs = ctx.runs.models.prefs();
+  const route = () =>
+    chooseModel({
+      selector: requestedModel,
+      provider: args.provider,
+      listed,
+      favourites: readFavourites(favouritesPath(ctx.env)),
+      fallback: prefs.default_model ?? settings.model,
+      state: ctx.runs.models,
+    });
+  // Probe the routed model with one 10 s message before launching; a dead favourite is cooled and the next one is used.
+  const resolved =
+    ctx.env.OPENCODE_MCP_PROBE === "0"
+      ? route()
+      : await chooseProbed(route, ctx.runs.models, cliProbe(settings.binary ?? "opencode"));
+  if (prefs.blocked_models.includes(resolved.model))
+    throw new BridgeError("INVALID_ARGUMENT", `Model is blocked: ${resolved.model}`);
 
   const readPaths = validateReadPaths(args.read_paths);
   const header =
@@ -286,7 +314,7 @@ async function delegate(
   }
 
   const records = ctx.runs.reconcile();
-  const slots = slotsView(records, ctx.runs.queuedCount(), ctx.runSettings);
+  const slots = slotsView(records, ctx.runs.queuedCount(), ctx.runs.slotSettings);
   const running = slots.running;
   const queued = slots.queued;
   const maxParallel = slots.max;
