@@ -68,7 +68,13 @@ export interface RunRecord {
 }
 
 /** Persists one JSON file per run under the runs directory. Writes are atomic (tmp + rename). */
+/** Files changed more recently than this are re-read on every call (see readCached). */
+const RACY_NS = 2_000_000_000n;
+
 export class RunStore {
+  /** Parsed records keyed by run id, valid while the file's inode, size and change times match. */
+  private readonly cache = new Map<string, { key: string; record: RunRecord }>();
+
   constructor(readonly dir: string) {}
 
   private fileFor(id: string): string {
@@ -93,20 +99,52 @@ export class RunStore {
     }
   }
 
+  /**
+   * Every valid record, newest first. Each file is stat'ed but parsed only when it changed since
+   * the last call (writes are tmp + rename, so a changed record always has a new inode). Returned
+   * records are copies, so callers may mutate them without touching the cache.
+   */
   list(): RunRecord[] {
     let names: string[];
     try {
       names = fs.readdirSync(this.dir);
     } catch {
+      this.cache.clear();
       return [];
     }
+    const present = new Set<string>();
     const records: RunRecord[] = [];
     for (const name of names) {
       if (!name.endsWith(".json")) continue;
-      const record = this.get(name.slice(0, -".json".length));
-      if (record) records.push(record);
+      const id = name.slice(0, -".json".length);
+      present.add(id);
+      const record = this.readCached(id);
+      if (record) records.push({ ...record });
     }
+    for (const id of this.cache.keys()) if (!present.has(id)) this.cache.delete(id);
     return records.sort((a, b) => b.created - a.created);
+  }
+
+  /** Single record through the same stat-keyed cache as list(). Returns the cached object: copy before mutating. */
+  readCached(id: string): RunRecord | null {
+    let stat: fs.BigIntStats;
+    try {
+      stat = fs.statSync(this.fileFor(id), { bigint: true });
+    } catch {
+      this.cache.delete(id);
+      return null;
+    }
+    const key = `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    const hit = this.cache.get(id);
+    if (hit?.key === key) return hit.record;
+    // Stat runs before the read: a replacement in between only causes one extra parse next call.
+    const record = this.get(id);
+    // Racy timestamps: a file changed within the last RACY_NS may be rewritten again inside the same
+    // kernel timestamp tick with the same size, so its key cannot prove freshness. Do not cache it.
+    const racy = stat.ctimeNs > BigInt(Date.now()) * 1_000_000n - RACY_NS;
+    if (record && !racy) this.cache.set(id, { key, record });
+    else this.cache.delete(id);
+    return record;
   }
 }
 

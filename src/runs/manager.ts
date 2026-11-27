@@ -38,6 +38,12 @@ const REAP_INTERVAL_MS = 10_000;
 export const DEFAULT_QUEUE_TTL_MS = 3_600_000;
 const PERSIST_THROTTLE_MS = 5_000;
 const WAIT_TICK_MS = 2_000;
+const WAIT_TICK_MAX_MS = 4_000;
+
+/** Fallback tick for waits: reset after a local finish, otherwise doubled up to the cap. */
+function nextWaitTick(tick: number, woke: boolean): number {
+  return woke ? WAIT_TICK_MS : Math.min(tick * 2, WAIT_TICK_MAX_MS);
+}
 
 export interface SubmitInput {
   name: string;
@@ -689,18 +695,25 @@ export class RunManager {
   /** Wait until this process has no active runs (after abort), bounded by `ms`. */
   async waitForActive(ms: number): Promise<boolean> {
     const deadline = Date.now() + ms;
+    let tick = WAIT_TICK_MS;
     while (this.active.size > 0 && Date.now() < deadline) {
-      await this.nextEvent(Math.min(WAIT_TICK_MS, deadline - Date.now()));
+      const woke = await this.nextEvent(Math.min(tick, deadline - Date.now()));
+      tick = nextWaitTick(tick, woke);
     }
     return this.active.size === 0;
   }
 
-  /** Wait until any listed run is terminal, or until `seconds` elapse. Never busy-polls. */
+  /**
+   * Wait until any listed run is terminal, or until `seconds` elapse. A finish of this process
+   * wakes it at once; foreign-session finishes are only visible on disk, so the fallback tick backs
+   * off while nothing changes and resets on every local finish.
+   */
   async waitAny(
     ids: string[],
     seconds: number,
   ): Promise<{ finished: RunRecord[]; pending: string[]; unknown: string[]; timed_out: boolean }> {
     const deadline = Date.now() + seconds * 1000;
+    let tick = WAIT_TICK_MS;
     for (;;) {
       // A run of another session may have finished since the last check, freeing a cwd.
       this.reconcile();
@@ -710,7 +723,8 @@ export class RunManager {
       if (done || Date.now() >= deadline) {
         return { ...snapshot, timed_out: !done };
       }
-      await this.nextEvent(Math.min(WAIT_TICK_MS, deadline - Date.now()));
+      const woke = await this.nextEvent(Math.min(tick, deadline - Date.now()));
+      tick = nextWaitTick(tick, woke);
     }
   }
 
@@ -719,23 +733,25 @@ export class RunManager {
     const pending: string[] = [];
     const unknown: string[] = [];
     for (const id of ids) {
-      const record = this.store.get(id);
+      const record = this.store.readCached(id);
       if (!record) unknown.push(id);
-      else if (isTerminal(record.status)) finished.push(record);
+      else if (isTerminal(record.status)) finished.push({ ...record });
       else pending.push(id);
     }
     return { finished, pending, unknown };
   }
 
-  private nextEvent(ms: number): Promise<void> {
+  /** Resolves true when a local run finished, false when the fallback tick elapsed. */
+  private nextEvent(ms: number): Promise<boolean> {
     return new Promise((resolve) => {
-      const done = () => {
+      const done = (woke: boolean) => {
         clearTimeout(timer);
-        this.events.off("finished", done);
-        resolve();
+        this.events.off("finished", onFinished);
+        resolve(woke);
       };
-      const timer = setTimeout(done, ms);
-      this.events.on("finished", done);
+      const onFinished = () => done(true);
+      const timer = setTimeout(() => done(false), ms);
+      this.events.on("finished", onFinished);
     });
   }
 

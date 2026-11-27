@@ -114,6 +114,11 @@ export class ModelState {
         try {
           const pid = Number(fs.readFileSync(lock, "utf8"));
           if (pid > 0) process.kill(pid, 0);
+          // A writer that died between creating and filling the lock leaves it empty: reclaim after a grace period.
+          else if (Date.now() - fs.statSync(lock).mtimeMs > 5_000) {
+            fs.rmSync(lock, { force: true });
+            continue;
+          }
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ESRCH") {
             fs.rmSync(lock, { force: true });
