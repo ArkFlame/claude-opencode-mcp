@@ -19,6 +19,7 @@ import {
 import { buildPoolStatus } from "../../src/pool/status.js";
 import { PoolSupervisor, type SupervisorOps } from "../../src/pool/supervisor.js";
 import { scanUnits } from "../../src/pool/units.js";
+import { ModelState } from "../../src/runs/health.js";
 import { type RunRecord, RunStore } from "../../src/runs/store.js";
 
 const dirs: string[] = [];
@@ -190,6 +191,80 @@ describe("pool scheduling", () => {
 });
 
 describe("provider limits", () => {
+  it("keeps non-limit errors out of lane penalties and exposes their evidence", () => {
+    const { ops, supervisor, config } = boot({ "a.md": OPEN });
+    supervisor.tick();
+    ops.end("a", 1, "tool error: const limit = 429; timeout path");
+    supervisor.tick();
+    expect(readPoolState(config.poolDir)?.lanes[0]).toMatchObject({
+      hits: 0,
+      effective_cap: 2,
+      backoff_until: 0,
+    });
+    const health = new ModelState(path.dirname(config.runsDir)).ledger()["p/fast"];
+    expect(health).toMatchObject({ total_failures: 1, last_failure_kind: "other" });
+    const record = new RunStore(config.runsDir).get(unitRecordId(config.id, "a"));
+    expect(record?.error_kind).toBe("other");
+    expect(record?.error_excerpt).toContain("const limit = 429");
+  });
+
+  it("skips a cooling model across lanes while a healthy model is available", () => {
+    const { ops, supervisor, config } = boot(
+      { "a.md": OPEN },
+      {
+        lanes: [
+          { name: "first", model: "p/a", cap: 1 },
+          { name: "same-model", model: "p/a", cap: 1 },
+          { name: "healthy", model: "p/b", cap: 1 },
+        ],
+      },
+    );
+    const models = new ModelState(path.dirname(config.runsDir));
+    models.record("p/a", false, "HTTP 429", START);
+    supervisor.tick();
+    expect(ops.spawns[0]?.args).toContain("p/b");
+    ops.end("a", 0);
+    supervisor.tick();
+    expect(models.ledger()["p/b"]).toMatchObject({ consecutive_failures: 0, cooldown_until: null });
+  });
+
+  it("honors persisted global and per-model caps across lanes", () => {
+    const { ops, supervisor, config } = boot(
+      { "a.md": OPEN, "b.md": OPEN, "c.md": OPEN },
+      {
+        lanes: [
+          { name: "first", model: "p/a", cap: 3 },
+          { name: "second", model: "p/a", cap: 3 },
+        ],
+      },
+    );
+    const models = new ModelState(path.dirname(config.runsDir));
+    models.setPrefs({ global_max_parallel: 2, max_parallel: { "p/a": 1 } });
+    supervisor.tick();
+    expect(ops.spawns).toHaveLength(1);
+    models.setPrefs({ max_parallel: { "p/a": 3 } });
+    supervisor.tick();
+    expect(ops.spawns).toHaveLength(2);
+    models.setPrefs({ global_max_parallel: 3 });
+    const store = new RunStore(config.runsDir);
+    const record = store.get(unitRecordId(config.id, "a"));
+    expect(record).not.toBeNull();
+    if (!record) throw new Error("missing mirrored run");
+    const external = {
+      ...record,
+      id: "external-run",
+      pool: null,
+      pid: process.pid,
+      pgid: process.pid,
+    };
+    store.save(external);
+    supervisor.tick();
+    expect(ops.spawns).toHaveLength(2);
+    store.save({ ...external, status: "done" });
+    supervisor.tick();
+    expect(ops.spawns).toHaveLength(3);
+  });
+
   it("requeues a limited unit, shrinks its lane and backs off before relaunching", () => {
     const { ops, supervisor, config } = boot(
       { "a.md": OPEN, "b.md": OPEN },
@@ -204,7 +279,11 @@ describe("provider limits", () => {
     expect(supervisor.unit("a")?.limitHits).toBe(1);
     const lane = readPoolState(config.poolDir)?.lanes[0];
     expect(lane?.effective_cap).toBe(1);
-    expect(lane?.backoff_until).toBe(START + 120_000);
+    expect(lane?.backoff_until).toBe(START + 60_000);
+    expect(lane?.last_limit_evidence).toContain("usage limit reached");
+    const view = buildPoolStatus(config.poolDir, START);
+    expect(view.lanes[0]?.backing_off_until_iso).toBe(new Date(START + 60_000).toISOString());
+    expect(view.lanes[0]?.backing_off_seconds).toBe(60);
     expect(ops.spawns.map((entry) => entry.key)).toEqual(["a", "b"]);
 
     ops.clock = START + 119_000;
@@ -463,7 +542,7 @@ describe("sqlite failures", () => {
     supervisor.tick();
     const view = buildPoolStatus(config.poolDir);
     expect(view.failed_units).toEqual([
-      expect.objectContaining({ unit: "a", exit_code: 3, error_kind: "exit" }),
+      expect.objectContaining({ unit: "a", exit_code: 3, error_kind: "other" }),
     ]);
     expect(view.failed_units[0]?.log_path).toBe(unitPaths(config.poolDir, "a").log);
   });
@@ -603,7 +682,7 @@ describe("pool events and controls", () => {
     expect(changes[0]).toMatchObject({ from: 1, to: 2, reason: "ramp" });
   });
 
-  it("cuts the ramp back by one step on a failure spike", () => {
+  it("does not cut the ramp back for failures without limit evidence", () => {
     const { ops, supervisor, config } = boot(
       { "a.md": OPEN, "b.md": OPEN, "c.md": OPEN },
       { ramp: { start: 1, step: 1, max: 2, everySeconds: 30, backoffOnFailures: 1 } },
@@ -619,6 +698,7 @@ describe("pool events and controls", () => {
     const changes = readEventsFrom(eventsFileForPool(config.poolDir), 0).events.filter(
       (e) => e.type === "lane_cap_changed",
     );
-    expect(changes.at(-1)).toMatchObject({ from: 2, to: 1, reason: "failure spike" });
+    expect(changes.some((event) => event.reason === "failure spike")).toBe(false);
+    expect(readPoolState(config.poolDir)?.lanes[0]?.effective_cap).toBe(2);
   });
 });

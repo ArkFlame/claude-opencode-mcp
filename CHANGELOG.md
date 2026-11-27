@@ -12,6 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Server instructions now tell the orchestrator how to listen for results: block on `wait_any` or `wait_pool`, never poll with a shell loop.
 
+## [1.7.0] - 2026-11-19
+### Added
+- Atomic, persisted model health ledger with failure evidence and per-model exponential cooldowns (1 minute to 30 minutes), reset by success.
+- `model_health`, `clear_model_health`, `set_model_prefs` and `set_max_parallel`; ordered preferred and blocked models, per-model caps, persisted global concurrency and `delegate_task` model `auto`.
+- Compact `list_runs` (default 30 rows; `detail: true` for full rows), compact `pool_status`, ISO backoff times, remaining seconds and last limit evidence. Failed runs expose bounded error excerpts.
+
+### Fixed
+- Provider limit hits require explicit rate-limit or quota evidence. Timeouts, provider blocks, numeric literals and generic tool errors no longer count as provider limits or shrink lanes.
+- Delegate and pool admissions share live-run slot accounting and respect persisted model caps.
+
 ## [1.6.0] - 2026-11-17
 ### Added
 - Event streams: pools write `events.jsonl` in their pool directory and single runs write `events/<id>.jsonl` under the runs directory. Events cover unit start, done, failed, requeued, stale, lane cap changes, and pool done or stopped; run start and done.

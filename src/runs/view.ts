@@ -21,6 +21,7 @@ export function runRow(
     run_id: record.id,
     name: record.name,
     status: record.status,
+    model: record.model,
     age_seconds: seconds(now - record.created),
     idle_seconds: running && record.started !== null ? seconds(now - record.last_activity) : null,
     cwd: record.cwd,
@@ -28,6 +29,8 @@ export function runRow(
     attempts: record.attempts,
     last_line: record.last_line,
     error_kind: record.error_kind ?? null,
+    error_excerpt:
+      (record.error_excerpt ?? record.error_raw ?? record.error)?.slice(0, 300) ?? null,
     queued_messages: queuedMessages,
   };
 }
@@ -58,6 +61,8 @@ export function runDetail(
     error: record.error,
     error_kind: record.error_kind ?? null,
     error_raw: record.error_raw ?? null,
+    error_excerpt:
+      (record.error_excerpt ?? record.error_raw ?? record.error)?.slice(0, 300) ?? null,
     final: {
       status_line: summary.status,
       commit: summary.commit,

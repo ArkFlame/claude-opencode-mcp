@@ -15,6 +15,9 @@ export interface LaneStatus {
   hits: number;
   avg_seconds: number | null;
   backing_off_until: number | null;
+  backing_off_until_iso: string | null;
+  backing_off_seconds: number;
+  last_limit_evidence: string | null;
 }
 
 export interface PoolStatusView {
@@ -112,6 +115,10 @@ export function buildPoolStatus(poolDir: string, now = Date.now()): PoolStatusVi
       hits: lane.hits,
       avg_seconds: avg === null ? null : Math.round(avg),
       backing_off_until: lane.backoff_until > now ? lane.backoff_until : null,
+      backing_off_until_iso:
+        lane.backoff_until > now ? new Date(lane.backoff_until).toISOString() : null,
+      backing_off_seconds: Math.max(0, Math.ceil((lane.backoff_until - now) / 1000)),
+      last_limit_evidence: lane.last_limit_evidence ?? null,
     };
   });
 
@@ -156,5 +163,17 @@ export function buildPoolStatus(poolDir: string, now = Date.now()): PoolStatusVi
     paused_reason: state?.paused_reason ?? null,
     rate_per_minute: Number(eta.perMinute.toFixed(3)),
     eta_minutes: eta.etaMinutes === null ? null : Math.round(eta.etaMinutes),
+  };
+}
+
+export function compactPoolStatus(status: PoolStatusView) {
+  return {
+    pool_id: status.pool_id,
+    status: status.status,
+    counts: status.counts,
+    lanes: status.lanes.map(
+      (lane) =>
+        `${lane.name} ${lane.model} running=${lane.running}/${lane.effective_cap} done=${lane.done} failed=${lane.failed} hits=${lane.hits} backing_off_until=${lane.backing_off_until_iso ?? "-"} remaining=${lane.backing_off_seconds}s evidence=${JSON.stringify(lane.last_limit_evidence)}`,
+    ),
   };
 }

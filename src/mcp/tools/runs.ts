@@ -6,7 +6,7 @@ import { BridgeError } from "../../errors.js";
 import { requestAllPoolStops, requestUnitAbort } from "../../pool/launch.js";
 import { countQueued, inboxFileFor } from "../../queue/inbox.js";
 import { slotsView, summaryLine } from "../../runs/manager.js";
-import { listModels } from "../../runs/models.js";
+import { liveCatalog } from "../../runs/routing.js";
 import { assertRunName } from "../../runs/names.js";
 import {
   assertMutable,
@@ -78,7 +78,8 @@ export function registerRunTools(server: McpServer, ctx: AppContext): void {
       ].join(" "),
       inputSchema: {
         status: z.enum(RUN_STATUSES).optional().describe("Only runs with this status."),
-        limit: z.number().int().min(1).max(200).optional().describe("Max rows (default 50)."),
+        limit: z.number().int().min(1).max(200).optional().describe("Max rows (default 30)."),
+        detail: z.boolean().optional().describe("Full rows instead of the compact default."),
         scope: SCOPE_PARAM,
       },
       annotations: { readOnlyHint: true },
@@ -91,15 +92,29 @@ export function registerRunTools(server: McpServer, ctx: AppContext): void {
         const all = filterByScope(ctx.runs.reconcile(), scope, me);
         const rows = all
           .filter((record) => !args.status || record.status === args.status)
-          .slice(0, args.limit ?? 50)
-          .map((record) => ({
-            ...runRow(record, now, countQueued(inboxFileFor(ctx.runs.store.dir, record.id))),
-            ...ownerFields(record, me),
-          }));
+          .slice(0, args.limit ?? 30)
+          .map((record) =>
+            args.detail
+              ? {
+                  ...runRow(record, now, countQueued(inboxFileFor(ctx.runs.store.dir, record.id))),
+                  ...ownerFields(record, me),
+                }
+              : {
+                  run_id: record.id,
+                  name: record.name,
+                  status: record.status,
+                  age_seconds: Math.max(0, Math.round((now - record.created) / 1000)),
+                  model: record.model,
+                  error_kind: record.error_kind ?? null,
+                  error_excerpt:
+                    (record.error_excerpt ?? record.error_raw ?? record.error)?.slice(0, 300) ??
+                    null,
+                },
+          );
         return {
           scope,
           summary_line: summaryLine(all, ctx.runs.maxParallel),
-          slots: slotsView(ctx.runs.store.list(), ctx.runs.queuedCount(), ctx.runSettings),
+          slots: slotsView(ctx.runs.store.list(), ctx.runs.queuedCount(), ctx.runs.slotSettings),
           ...(scope === "all" ? { owners: summarizeOwners(all, me) } : {}),
           runs: rows,
         };
@@ -241,7 +256,7 @@ export function registerRunTools(server: McpServer, ctx: AppContext): void {
           pending: waited.pending,
           unknown: waited.unknown,
           timed_out: waited.timed_out,
-          slots: slotsView(ctx.runs.reconcile(), ctx.runs.queuedCount(), ctx.runSettings),
+          slots: slotsView(ctx.runs.reconcile(), ctx.runs.queuedCount(), ctx.runs.slotSettings),
           refill_hint:
             waited.finished.length > 0
               ? "Start the next queued task now, then wait again."
@@ -254,19 +269,26 @@ export function registerRunTools(server: McpServer, ctx: AppContext): void {
     "list_models",
     {
       title: "List OpenCode models",
-      description: `Models from \`opencode models\`. The default run model is ${ctx.runSettings.model}. Cached for five minutes.`,
+      description: [
+        "Two separated lists from `opencode models` (cached five minutes).",
+        "`favourites`: priority order, each with provider, model and id (provider/model); a call that omits `model` goes to the first healthy one, and `next_default` says where that is.",
+        "`other`: every other model, grouped by provider.",
+        "Ids are always provider/model. Selectors accepted by delegate_task, create_session and run_pool:",
+        "a full id, `model@provider` (deepseek@commandcode), `provider/partial` (commandcode/deepseek), or a partial model with the provider argument.",
+      ].join(" "),
       inputSchema: { refresh: z.boolean().optional().describe("Bypass the cache.") },
       annotations: { readOnlyHint: true },
     },
     async (args) =>
-      guard(async () => {
-        const models = await listModels(ctx.runSettings.binary, { refresh: args.refresh === true });
-        return {
-          default_model: ctx.runSettings.model,
-          models: models ?? [],
-          available: models !== null,
-        };
-      }),
+      guard(() =>
+        liveCatalog({
+          env: ctx.env,
+          binary: ctx.runSettings.binary,
+          state: ctx.runs.models,
+          fallback: ctx.runSettings.model,
+          refresh: args.refresh === true,
+        }),
+      ),
   );
 
   server.registerTool(

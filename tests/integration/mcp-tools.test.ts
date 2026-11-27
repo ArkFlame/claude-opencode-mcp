@@ -17,7 +17,7 @@ import { RunStore } from "../../src/runs/store.js";
 import { createLogger } from "../../src/util/logger.js";
 
 const FAKE = new URL("../helpers/fake-opencode-cli.mjs", import.meta.url).pathname;
-const ENV_KEYS = ["FAKE_MODE", "FAKE_DELAY_MS"] as const;
+const ENV_KEYS = ["FAKE_MODE", "FAKE_DELAY_MS", "CLAUDE_OPENCODE_FAVOURITES"] as const;
 const saved: Record<string, string | undefined> = {};
 const dirs: string[] = [];
 
@@ -31,6 +31,17 @@ function tempDir(prefix: string): string {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   dirs.push(dir);
   return dir;
+}
+
+/** Listed model ids from list_models, favourites first (only those the CLI lists), then the rest. */
+function listedIds(data: Record<string, any>): string[] {
+  const favourites = (data.favourites as Array<{ id: string; listed: boolean | null }>)
+    .filter((entry) => entry.listed !== false)
+    .map((entry) => entry.id);
+  const others = (data.other as Array<{ models: Array<{ id: string }> }>).flatMap((group) =>
+    group.models.map((model) => model.id),
+  );
+  return [...favourites, ...others];
 }
 
 async function call(name: string, args: Record<string, unknown> = {}) {
@@ -58,6 +69,7 @@ beforeEach(async () => {
   process.env.FAKE_MODE = "reply";
   process.env.FAKE_DELAY_MS = "50";
   root = tempDir("cop-int-");
+  process.env.CLAUDE_OPENCODE_FAVOURITES = path.join(root, "favourites.json");
   workdir = path.join(root, "project");
   fs.mkdirSync(workdir);
   const logger = createLogger({ file: path.join(root, "bridge.log") });
@@ -117,9 +129,97 @@ describe("MCP tool surface", () => {
       "queue_message",
       "list_messages",
       "cancel_message",
+      "model_health",
+      "set_model_prefs",
+      "clear_model_health",
+      "set_max_parallel",
     ]) {
       expect(names).toContain(expected);
     }
+  });
+});
+
+describe("model preferences and health tools", () => {
+  it("queues at the model cap and applies runtime reductions without killing workers", async () => {
+    process.env.FAKE_DELAY_MS = "300";
+    const model = listedIds((await call("list_models")).data)[0] as string;
+    await call("set_max_parallel", { max_parallel: 2 });
+    await call("set_model_prefs", { max_parallel: { [model]: 1 } });
+    const first = await call("delegate_task", {
+      task: "first",
+      cwd: workdir,
+      model,
+      allow_shared_cwd: true,
+    });
+    const second = await call("delegate_task", {
+      task: "second",
+      cwd: workdir,
+      model,
+      allow_shared_cwd: true,
+    });
+    expect(first.data.status).toBe("running");
+    expect(second.data.status).toBe("queued");
+    await call("set_max_parallel", { max_parallel: 1 });
+    expect((await call("get_run", { run_id: first.data.run_id })).data.status).toBe("running");
+    await call("wait_any", { run_ids: [first.data.run_id], seconds: 10 });
+    await call("wait_any", { run_ids: [second.data.run_id], seconds: 10 });
+    expect((await call("get_run", { run_id: second.data.run_id })).data.status).toBe("done");
+  });
+
+  it("persists partial preferences, auto-selects, records success, and clears health", async () => {
+    const listed = await call("list_models");
+    const model = listedIds(listed.data)[0] as string;
+    expect(typeof model).toBe("string");
+    expect(
+      (
+        await call("set_model_prefs", {
+          preferred_models: [model],
+          max_parallel: { [model]: 1 },
+        })
+      ).isError,
+    ).toBe(false);
+    await call("set_model_prefs", { default_model: model });
+    const run = await call("delegate_task", {
+      task: "health check",
+      cwd: workdir,
+      model: "auto",
+      wait_seconds: 10,
+    });
+    expect(run.isError).toBe(false);
+    expect(run.data.model).toBe(model);
+    expect(run.data.model_note).toBeNull();
+    const health = await call("model_health", { model, compact: false });
+    expect(health.data.models).toHaveLength(1);
+    expect(health.data.models[0]).toMatchObject({
+      model,
+      consecutive_failures: 0,
+      total_failures: 0,
+      cooldown_until: null,
+    });
+    expect(health.data.models[0].last_success_at).toBeTruthy();
+    expect(health.data.prefs.max_parallel).toEqual({ [model]: 1 });
+    await call("clear_model_health", { model });
+    expect((await call("model_health")).data.models).toEqual([]);
+    expect((await call("set_max_parallel", { max_parallel: 3 })).data.slots).toMatchObject({
+      max: 3,
+      source: "prefs",
+    });
+    expect((await call("list_runs")).data.slots.max).toBe(3);
+    const prefs = JSON.parse(fs.readFileSync(path.join(root, "model-prefs.json"), "utf8"));
+    expect(prefs.global_max_parallel).toBe(3);
+    expect((await call("set_max_parallel", { max_parallel: 0 })).isError).toBe(true);
+  });
+
+  it("defaults to compact rows and supports detail, limit and status filters", async () => {
+    await call("delegate_task", { task: "compact", cwd: workdir, wait_seconds: 10 });
+    const compact = await call("list_runs", { limit: 1, status: "done" });
+    expect(compact.data.runs).toHaveLength(1);
+    expect(Object.keys(compact.data.runs[0]).sort()).toEqual(
+      ["run_id", "name", "status", "age_seconds", "model", "error_kind", "error_excerpt"].sort(),
+    );
+    const full = await call("list_runs", { detail: true });
+    expect(full.data.runs[0].cwd).toBe(workdir);
+    expect((await call("list_runs", { status: "failed" })).data.runs).toEqual([]);
   });
 });
 
@@ -171,7 +271,41 @@ describe("delegate_task and run tracking", () => {
   it("lists models from the CLI", async () => {
     const { data } = await call("list_models", { refresh: true });
     expect(data.available).toBe(true);
-    expect(data.models).toEqual(["opencode-go/hy4-flash-free", "opencode-go/other-model"]);
+    expect(listedIds(data).sort()).toEqual([
+      "opencode-go/hy4-flash-free",
+      "opencode-go/other-model",
+    ]);
+    expect(data.favourites).toEqual([]);
+  });
+
+  it("routes an omitted model to the first favourite and keeps explicit selectors exact", async () => {
+    fs.writeFileSync(
+      process.env.CLAUDE_OPENCODE_FAVOURITES as string,
+      JSON.stringify({ favourites: ["opencode-go/other-model", "opencode-go/hy4-flash-free"] }),
+    );
+    const catalog = await call("list_models", { refresh: true });
+    expect(catalog.data.favourites.map((entry: { id: string }) => entry.id)).toEqual([
+      "opencode-go/other-model",
+      "opencode-go/hy4-flash-free",
+    ]);
+    expect(catalog.data.other).toEqual([]);
+
+    const routed = await call("delegate_task", {
+      task: "Favourite routing",
+      cwd: workdir,
+      wait_seconds: 30,
+    });
+    expect(routed.data.model).toBe("opencode-go/other-model");
+    expect(routed.data.model_note).toBeNull();
+
+    const explicit = await call("delegate_task", {
+      task: "Explicit selector",
+      cwd: workdir,
+      model: "hy4-flash",
+      provider: "opencode-go",
+      wait_seconds: 30,
+    });
+    expect(explicit.data.model).toBe("opencode-go/hy4-flash-free");
   });
 
   it("wait_any reports unknown ids and returns finished runs without busy-polling", async () => {
@@ -331,7 +465,7 @@ describe("two Claude sessions on one runs directory", () => {
         "foreign-run-1",
       );
 
-      const all = await a.callAs("list_runs", { scope: "all" });
+      const all = await a.callAs("list_runs", { scope: "all", detail: true });
       const foreign = all.data.runs.find(
         (row: { run_id: string }) => row.run_id === "foreign-run-1",
       );

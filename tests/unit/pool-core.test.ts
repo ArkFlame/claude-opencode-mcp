@@ -89,10 +89,10 @@ describe("lane selection and limit penalties", () => {
   it("matches the provider limit markers case-insensitively", () => {
     for (const text of [
       "usage limit reached",
-      "Insufficient balance",
+      "quota exceeded",
       "HTTP 429",
-      "tier_limit_exceeded",
-      "Provider blocked",
+      "too many requests",
+      "resets at midnight",
     ]) {
       expect(isLimitTail(text), text).toBe(true);
     }
@@ -103,7 +103,8 @@ describe("lane selection and limit penalties", () => {
     const tail = "discussed the timeout path\nStatus: PASS\n";
     expect(hasStatusLine(tail)).toBe(true);
     expect(isLimitFailure(0, tail)).toBe(false);
-    expect(isLimitFailure(1, tail)).toBe(true);
+    expect(isLimitFailure(1, tail)).toBe(false);
+    expect(isLimitFailure(0, "rate limit discussed\nStatus: PASS\n")).toBe(false);
     expect(isLimitFailure(0, "rate limit exceeded")).toBe(true);
   });
 

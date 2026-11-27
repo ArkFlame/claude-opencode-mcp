@@ -16,7 +16,9 @@ import {
 import { buildResumeArgs, findSessionIdByTitle, unitSessionTitles } from "../queue/resume.js";
 import { sharedSection } from "../runs/brief.js";
 import { classifySqlite, extractErrorLine } from "../runs/errors.js";
-import { buildRunArgs } from "../runs/manager.js";
+import { classifyFailure, limitEvidence, ModelState } from "../runs/health.js";
+import { buildRunArgs, isLiveRun } from "../runs/manager.js";
+import { sharedBackendEnabled } from "../runs/shared-agents.js";
 import { isTransientError, RampGate, rampConfigFromEnv } from "../runs/ramp.js";
 import { isProcessAlive, killProcessGroup, RunStore } from "../runs/store.js";
 import { findLowDisk, freeMbAt, type LowDisk, minFreeMb, opencodeDataDir } from "../util/disk.js";
@@ -106,6 +108,7 @@ export interface SupervisorOptions {
 const RAMP_PAUSE_MS = 600_000;
 
 export class PoolSupervisor {
+  private readonly models: ModelState;
   private readonly units = new Map<string, UnitRecord>();
   private readonly unitNames = new Map<string, Set<string>>();
   private readonly lanes: LaneState[];
@@ -136,6 +139,7 @@ export class PoolSupervisor {
     private readonly options: SupervisorOptions = {},
   ) {
     this.store = new RunStore(config.runsDir);
+    this.models = new ModelState(path.dirname(config.runsDir));
     this.lanes = config.lanes.map((lane) => ({
       name: lane.name,
       model: lane.model,
@@ -161,6 +165,7 @@ export class PoolSupervisor {
         lane.effectiveCap = Math.min(lane.cap, saved.effective_cap);
         lane.hits = saved.hits;
         lane.backoffUntil = saved.backoff_until;
+        lane.lastLimitEvidence = saved.last_limit_evidence;
         lane.sqliteShrink = saved.sqlite_shrink ?? 0;
       }
     }
@@ -539,7 +544,7 @@ export class PoolSupervisor {
     this.seenStates.set(unit.key, unit.state);
     if (previous === undefined || previous === unit.state) return;
     const attemptEnded = previous === "running" || previous === "killing";
-    if (attemptEnded && (unit.state === "failed" || unit.state === "queued")) {
+    if (attemptEnded && (unit.errorKind === "rate_limit" || unit.errorKind === "quota")) {
       this.failureTimes.push(this.ops.now());
       if (this.failureTimes.length > 1_000) this.failureTimes.splice(0, 500);
     }
@@ -639,6 +644,13 @@ export class PoolSupervisor {
   }
 
   private afterKill(unit: UnitRecord, now: number): void {
+    this.models.record(
+      unit.model ?? this.lanes.find((lane) => lane.name === unit.lane)?.model ?? "",
+      false,
+      unit.error ?? "worker killed",
+      now,
+      unit.error === "hard timeout" || unit.error === "idle",
+    );
     const message = unit.message ?? null;
     unit.message = null;
     this.settleMessage(unit.key, message, false, unit.error, now, unit.error === REDELIVER_NOW);
@@ -673,18 +685,27 @@ export class PoolSupervisor {
   private finish(unit: UnitRecord, exitCode: number | null, now: number): void {
     const paths = unitPaths(this.config.poolDir, unit.key);
     const tail = readTail(paths.log);
+    const limit = isLimitFailure(exitCode, tail) ? limitEvidence(tail) : null;
+    const failure = classifyFailure(tail);
+    this.models.record(
+      unit.model ?? this.lanes.find((lane) => lane.name === unit.lane)?.model ?? "",
+      exitCode === 0 && !limit,
+      tail || `exit ${exitCode}`,
+      now,
+    );
     const message = unit.message ?? null;
     unit.message = null;
     unit.pid = null;
     unit.pgid = null;
-    if (isLimitFailure(exitCode, tail)) {
+    if (limit) {
+      unit.errorKind = limit.kind;
+      unit.errorRaw = limit.excerpt;
       this.settleMessage(unit.key, message, false, null, now, true);
       this.limitHit(unit, now);
       return;
     }
     const transient = exitCode !== 0 && isTransientError(tail);
-    const sqlite =
-      exitCode === 0 ? null : (classifySqlite(tail) ?? (transient ? "sqlite_other" : null));
+    const sqlite = exitCode === 0 ? null : classifySqlite(tail);
     if (sqlite) {
       this.settleMessage(unit.key, message, false, sqlite, now);
       this.sqliteHit(unit, exitCode, sqlite, extractErrorLine(tail), now, transient);
@@ -700,6 +721,9 @@ export class PoolSupervisor {
       unit.state = "done";
       unit.finished = now;
       unit.error = null;
+      for (const lane of this.lanes) {
+        if (lane.model === unit.model) lane.backoffUntil = 0;
+      }
       this.consecutiveHits = 0;
       this.noteSqliteSuccess();
     } else if (exitCode === null && unit.attempts < MAX_LOST_ATTEMPTS) {
@@ -710,8 +734,8 @@ export class PoolSupervisor {
       unit.state = "failed";
       unit.finished = now;
       unit.error = error;
-      unit.errorKind = exitCode === null ? "worker_lost" : "exit";
-      unit.errorRaw = extractErrorLine(tail);
+      unit.errorKind = failure.kind;
+      unit.errorRaw = failure.excerpt || error;
     }
     this.save(unit);
   }
@@ -792,7 +816,11 @@ export class PoolSupervisor {
 
   private limitHit(unit: UnitRecord, now: number): void {
     const lane = this.lanes.find((entry) => entry.name === unit.lane);
-    if (lane) applyLimitHit(lane, now);
+    if (lane) {
+      applyLimitHit(lane, now);
+      lane.backoffUntil = Date.parse(this.models.ledger()[lane.model]?.cooldown_until ?? "") || now;
+      lane.lastLimitEvidence = unit.errorRaw;
+    }
     fs.rmSync(unitPaths(this.config.poolDir, unit.key).exit, { force: true });
     unit.limitHits += 1;
     unit.state = "queued";
@@ -827,10 +855,32 @@ export class PoolSupervisor {
     const low = this.lowDisk();
     this.pausedReason = low ? "disk_low" : null;
     if (low) return;
+    const prefs = this.models.prefs();
+    const max = prefs.global_max_parallel ?? this.config.globalMaxParallel ?? 10;
     for (const { unit } of queued) {
       if ((unit.notBefore ?? 0) > now) continue;
       const busy = this.busyByLane();
-      const lane = pickLane(this.lanes, busy, now);
+      const records = this.store.list().filter(isLiveRun);
+      // Include fake/adopted workers even when process liveness is supplied by test ops.
+      const ownIds = new Set(
+        this.running().map((entry) => unitRecordId(this.config.id, entry.key)),
+      );
+      const external = records.filter((record) => !ownIds.has(record.id));
+      if (external.length + this.running().length >= max) return;
+      const eligible = this.lanes.filter((lane) => {
+        if (prefs.blocked_models.includes(lane.model)) return false;
+        const cap = prefs.max_parallel[lane.model];
+        const count =
+          external.filter((record) => record.model === lane.model).length +
+          this.running().filter(
+            (entry) =>
+              entry.model === lane.model ||
+              this.lanes.find((lane) => lane.name === entry.lane)?.model === lane.model,
+          ).length;
+        return cap === undefined || count < cap;
+      });
+      const healthy = eligible.filter((lane) => !this.models.cooling(lane.model, now));
+      const lane = pickLane(healthy.length ? healthy : eligible, busy, now);
       if (!lane) return;
       if (fs.existsSync(unitPaths(this.config.poolDir, unit.key).abort)) {
         unit.error = "aborted";
@@ -851,6 +901,7 @@ export class PoolSupervisor {
   }
 
   private launch(unit: UnitRecord, lane: LaneState, now: number): void {
+    unit.model = lane.model;
     const paths = unitPaths(this.config.poolDir, unit.key);
     try {
       const pending = this.pendingFor(unit.key, now);
@@ -878,6 +929,7 @@ export class PoolSupervisor {
           agent: null,
           title: `pool ${unit.key}`,
           promptFile: paths.prompt,
+          standalone: !sharedBackendEnabled(),
         });
         unit.message = null;
       }
@@ -898,6 +950,7 @@ export class PoolSupervisor {
       unit.killedAt = null;
       unit.error = null;
       unit.errorKind = null;
+      unit.errorRaw = null;
       unit.notBefore = null;
       unit.finished = null;
     } catch (error) {
@@ -907,6 +960,10 @@ export class PoolSupervisor {
       unit.state = "failed";
       unit.finished = now;
       unit.error = reason;
+      const failure = classifyFailure(reason);
+      unit.errorKind = failure.kind;
+      unit.errorRaw = failure.excerpt;
+      this.models.record(lane.model, false, reason, now);
     }
     this.save(unit);
   }
@@ -916,6 +973,12 @@ export class PoolSupervisor {
     this.emit("pool_stopped", { status, reason });
     this.reason = reason;
     for (const unit of this.running()) {
+      this.models.record(
+        unit.model ?? this.lanes.find((lane) => lane.name === unit.lane)?.model ?? "",
+        false,
+        reason,
+        now,
+      );
       if (unit.pgid !== null) this.ops.signal(unit.pgid, "SIGTERM");
       const message = unit.message ?? null;
       unit.message = null;
@@ -990,6 +1053,7 @@ export class PoolSupervisor {
         effective_cap: lane.effectiveCap,
         hits: lane.hits,
         backoff_until: lane.backoffUntil,
+        last_limit_evidence: lane.lastLimitEvidence ?? null,
         sqlite_shrink: lane.sqliteShrink,
       })),
     });

@@ -40,6 +40,7 @@ export interface PoolConfig {
   /** Owning Claude session; unit workers inherit it. Absent on pools started before 1.5.0. */
   ownerId?: string | null;
   ownerLabel?: string | null;
+  globalMaxParallel?: number;
 }
 
 export type UnitState = "queued" | "running" | "killing" | "done" | "failed";
@@ -49,6 +50,7 @@ export interface UnitRecord {
   file: string;
   names: string[];
   lane: string | null;
+  model?: string;
   state: UnitState;
   attempts: number;
   timeouts: number;
@@ -92,6 +94,7 @@ export interface PoolState {
     effective_cap: number;
     hits: number;
     backoff_until: number;
+    last_limit_evidence?: string | null;
     /** Slots taken off by sqlite failures and not yet restored. Absent before 1.6.0. */
     sqlite_shrink?: number;
   }>;
@@ -267,7 +270,7 @@ export function syncRunRecord(
     cwd: config.cwd,
     branch: null,
     agent: null,
-    model: lane?.model ?? "",
+    model: unit.model ?? lane?.model ?? "",
     model_note: null,
     allow_shared_cwd: true,
     attempts: unit.attempts,
@@ -291,6 +294,7 @@ export function syncRunRecord(
     pool: poolId,
     error_kind: unit.errorKind ?? null,
     error_raw: unit.errorRaw ?? null,
+    error_excerpt: (unit.errorRaw ?? unit.error)?.slice(0, 300) ?? null,
   };
   store.save(record);
 }

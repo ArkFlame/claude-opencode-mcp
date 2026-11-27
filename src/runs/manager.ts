@@ -6,6 +6,7 @@ import { appendEvent, eventsFileForRun } from "../events/log.js";
 import type { Logger } from "../util/logger.js";
 import { type AttemptResult, KILL_GRACE_MS, runAttempt } from "./attempt.js";
 import { runErrorKind } from "./errors.js";
+import { classifyFailure, type ModelPrefs, ModelState } from "./health.js";
 import { foreignCwdHolder } from "./lock.js";
 import { createRunOwner, type OwnerScope, ownershipOf, type RunOwner } from "./owner.js";
 import {
@@ -26,6 +27,8 @@ import {
   type RunStatus,
   type RunStore,
 } from "./store.js";
+import { materializeSharedAgents, sharedBackendEnabled } from "./shared-agents.js";
+import { readLogTail } from "./view.js";
 
 /** A run may outlive its own deadline by this much before the reaper treats it as stuck. */
 const REAP_MARGIN_MS = 60_000;
@@ -61,7 +64,8 @@ interface Job {
 
 export interface RunManagerOptions {
   store: RunStore;
-  settings: Pick<RunSettings, "binary" | "maxParallel" | "retry" | "timeoutMs">;
+  settings: Pick<RunSettings, "binary" | "maxParallel" | "retry" | "timeoutMs"> &
+    Partial<Pick<RunSettings, "maxParallelSource">>;
   logger: Logger;
   ownerPid?: number;
   /** Owning session; derived from the process environment when omitted. */
@@ -78,8 +82,11 @@ export function buildRunArgs(input: {
   agent: string | null;
   title: string;
   promptFile: string;
+  /** false attaches to the shared background service instead of a private server. */
+  standalone?: boolean;
 }): string[] {
-  const args = ["run", "--standalone", "--format", "json", "--auto", "-m", input.model];
+  const args = ["run", ...(input.standalone === false ? [] : ["--standalone"])];
+  args.push("--format", "json", "--auto", "-m", input.model);
   if (input.agent) args.push("--agent", input.agent);
   args.push(
     "--title",
@@ -136,6 +143,7 @@ export function queueTtlOf(record: RunRecord, defaultMs: number): number {
 }
 
 export class RunManager {
+  readonly models: ModelState;
   private readonly active = new Map<string, Job>();
   private queue: Job[] = [];
   private readonly events = new EventEmitter();
@@ -148,6 +156,7 @@ export class RunManager {
   private wakeTarget = Number.POSITIVE_INFINITY;
 
   constructor(private readonly options: RunManagerOptions) {
+    this.models = new ModelState(path.dirname(options.store.dir));
     this.owner = options.owner ?? createRunOwner({ env: process.env });
     this.ownerPid = options.ownerPid ?? this.owner.pid;
     this.ramp = new RampGate(rampConfigFromEnv(process.env));
@@ -159,11 +168,33 @@ export class RunManager {
   }
 
   get maxParallel(): number {
-    return this.options.settings.maxParallel;
+    return this.models.prefs().global_max_parallel ?? this.options.settings.maxParallel;
+  }
+
+  setMaxParallel(value: number): void {
+    if (!Number.isInteger(value) || value < 1 || value > 64)
+      throw new Error("max_parallel must be 1..64");
+    this.setModelPrefs({ global_max_parallel: value });
+  }
+
+  setModelPrefs(update: Partial<ModelPrefs>): ModelPrefs {
+    const prefs = this.models.setPrefs(update);
+    this.pump();
+    return prefs;
   }
 
   get settings(): RunManagerOptions["settings"] {
     return this.options.settings;
+  }
+
+  get slotSettings(): { maxParallel: number; maxParallelSource: string } {
+    return {
+      maxParallel: this.maxParallel,
+      maxParallelSource:
+        this.models.prefs().global_max_parallel === null
+          ? (this.options.settings.maxParallelSource ?? "settings")
+          : "prefs",
+    };
   }
 
   /** Reap leftovers from earlier processes and start the periodic reaper. */
@@ -237,6 +268,16 @@ export class RunManager {
   }
 
   private canStart(job: Job, foreign: RunRecord[]): boolean {
+    const prefs = this.models.prefs();
+    const cap = prefs.max_parallel[job.input.model];
+    if (prefs.blocked_models.includes(job.input.model)) return false;
+    const busy =
+      foreign.filter(
+        (record) =>
+          !this.active.has(record.id) && record.model === job.input.model && isLiveRun(record),
+      ).length +
+      [...this.active.values()].filter((active) => active.input.model === job.input.model).length;
+    if (cap !== undefined && busy >= cap) return false;
     if (job.input.allowSharedCwd) return true;
     for (const active of this.active.values()) {
       if (active.input.cwd === job.input.cwd) return false;
@@ -256,12 +297,15 @@ export class RunManager {
 
   private pump(): void {
     const foreign = this.foreignRuns();
-    const max = this.options.settings.maxParallel;
-    while (this.active.size < max) {
-      const index = this.queue.findIndex((job) => this.canStart(job, foreign));
+    const max = this.maxParallel;
+    let running = foreign.filter(isLiveRun).length;
+    while (running < max) {
+      const runnable = this.queue.filter((job) => this.canStart(job, foreign));
+      const next = runnable.find((job) => !this.models.cooling(job.input.model)) ?? runnable[0];
+      const index = next ? this.queue.indexOf(next) : -1;
       if (index < 0) return;
       const now = Date.now();
-      const wait = this.ramp.admitAt(now, this.active.size, max);
+      const wait = this.ramp.admitAt(now, running, max);
       if (wait !== null) {
         if (Number.isFinite(wait)) this.wakeAt(wait);
         return;
@@ -270,6 +314,7 @@ export class RunManager {
       if (!job) return;
       this.ramp.launched(now);
       this.active.set(job.record.id, job);
+      running += 1;
       void this.execute(job);
     }
   }
@@ -320,7 +365,12 @@ export class RunManager {
         record.error = null;
         this.persist(record);
         const env: NodeJS.ProcessEnv = { ...process.env };
-        if (input.agentConfig) env.OPENCODE_CONFIG_CONTENT = input.agentConfig;
+        // One shared backend when the agent profiles can be served from the global config;
+        // otherwise a private server that gets them through OPENCODE_CONFIG_CONTENT.
+        const shared =
+          sharedBackendEnabled() &&
+          (!input.agentConfig || materializeSharedAgents(input.agentConfig));
+        if (input.agentConfig && !shared) env.OPENCODE_CONFIG_CONTENT = input.agentConfig;
         result = await runAttempt(
           {
             command: this.options.settings.binary,
@@ -329,6 +379,7 @@ export class RunManager {
               agent: input.agent,
               title: `${input.name} (${record.id})`,
               promptFile: record.prompt_file,
+              standalone: !shared,
             }),
             cwd: input.cwd,
             env,
@@ -424,6 +475,16 @@ export class RunManager {
     else if (end === "idle") record.error = `no output for ${Math.round(input.idleMs / 1000)}s`;
     else if (status === "failed")
       record.error = result?.errorMessage ?? "run ended without a final reply";
+    const evidence = [record.error_raw, readLogTail(record.log_file), record.error]
+      .filter(Boolean)
+      .join("\n");
+    const failure = classifyFailure(evidence, status === "timeout");
+    if (status !== "done" && status !== "aborted") {
+      record.error_excerpt = failure.excerpt;
+      if (["rate_limit", "quota", "auth", "model_disabled_403", "other"].includes(failure.kind))
+        record.error_kind = failure.kind;
+    }
+    this.noteHealth(record, evidence);
     appendEvent(eventsFileForRun(this.store.dir, record.id), "run_done", {
       run_id: record.id,
       status: record.status,
@@ -602,11 +663,27 @@ export class RunManager {
     }
     record.status = status;
     record.error = reason;
+    record.error_kind = status === "aborted" ? "aborted" : "other";
+    record.error_excerpt = reason.slice(0, 300);
     record.finished = Date.now();
     record.pid = null;
     record.pgid = null;
+    if (record.started !== null) this.noteHealth(record, reason);
     this.persist(record);
     this.events.emit("finished", record.id);
+  }
+  private noteHealth(record: RunRecord, text: string): void {
+    try {
+      this.models.record(
+        record.model,
+        record.status === "done",
+        text,
+        Date.now(),
+        record.status === "timeout",
+      );
+    } catch (error) {
+      this.options.logger.warn("failed to persist model health", { error: String(error) });
+    }
   }
 
   /** Wait until this process has no active runs (after abort), bounded by `ms`. */

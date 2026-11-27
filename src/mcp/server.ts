@@ -13,9 +13,11 @@ import type { AppContext } from "./execute.js";
 import { registerAbortSession } from "./tools/abort-session.js";
 import { registerCreateSession } from "./tools/create-session.js";
 import { registerDelegateTask } from "./tools/delegate-task.js";
+import { registerFavouriteTools } from "./tools/favourites.js";
 import { registerGetDiff } from "./tools/get-diff.js";
 import { registerGetSession } from "./tools/get-session.js";
 import { registerListAgents } from "./tools/list-agents.js";
+import { registerModelHealthTools } from "./tools/model-health.js";
 import { registerPoolTools } from "./tools/pool.js";
 import { registerQueueTools } from "./tools/queue.js";
 import { registerRunTools } from "./tools/runs.js";
@@ -40,7 +42,7 @@ export const SERVER_VERSION = resolveServerVersion();
 export const SERVER_INSTRUCTIONS = [
   "Claude Code is the orchestrator; this server runs OpenCode agents in the background, in the same workspace or in git worktrees.",
   "Start work with create_worktree (optional) then delegate_task, which returns a run_id at once. Collect results with wait_any and get_run; check list_runs before declaring the fleet idle and abort_run or abort_all stale runs.",
-  "Up to CLAUDE_OPENCODE_MAX_PARALLEL runs execute at once (default 10); extra runs queue FIFO and launches ramp up automatically (CLAUDE_OPENCODE_RAMP_*). Use list_models to see valid model ids.",
+  "Up to CLAUDE_OPENCODE_MAX_PARALLEL runs execute at once (default 10); extra runs queue FIFO and launches ramp up automatically (CLAUDE_OPENCODE_RAMP_*). Use list_models for favourites (routed first when a call omits model) and other models; selectors like deepseek@commandcode are accepted.",
   "create_session + send_message remain available for multi-step conversations that must keep context.",
   "Read-only agents: deepseek-researcher, deepseek-reviewer. Editing agent: deepseek-coder. Test-running agent: deepseek-tester.",
   "After a coder session, call get_diff to inspect exactly what changed before reporting back to the user.",
@@ -98,6 +100,8 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
   registerAbortSession(server, ctx);
   registerListAgents(server, ctx);
   registerRunTools(server, ctx);
+  registerModelHealthTools(server, ctx);
+  registerFavouriteTools(server, ctx);
   registerPoolTools(server, ctx);
   registerQueueTools(server, ctx);
   registerWhoami(server, ctx);

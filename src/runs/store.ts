@@ -59,6 +59,7 @@ export interface RunRecord {
   error_kind?: string | null;
   /** Raw error text as opencode reported it, before classification. */
   error_raw?: string | null;
+  error_excerpt?: string | null;
   /** Hard timeout and idle limit of this run, in ms (1.6.0+). Absent: the settings apply. */
   timeout_ms?: number | null;
   idle_ms?: number | null;

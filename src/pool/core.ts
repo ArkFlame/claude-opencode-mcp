@@ -1,3 +1,7 @@
+import { limitEvidence } from "../runs/health.js";
+
+export { LIMIT_PATTERN } from "../runs/health.js";
+
 /** Pure scheduling rules for pool mode. No I/O here: everything is unit-tested with plain values. */
 
 /** Names too common to mean a conflict on their own; they are capped by per_file_cap instead. */
@@ -32,10 +36,6 @@ export const KILL_GRACE_MS = 5_000;
 export const MAX_LOST_ATTEMPTS = 3;
 /** One requeue after a hard timeout; the second timeout fails the unit. */
 export const MAX_TIMEOUTS = 2;
-
-/** Log-tail markers of provider limits and transient failures. Matches the spec list exactly. */
-export const LIMIT_PATTERN =
-  /usage limit|Insufficient balance|rate limit|429|timed out|timeout|tier_limit_exceeded|concurrency limit|rpm limit|Provider blocked/i;
 
 const RS_NAME_PATTERN = /\b[A-Za-z0-9_]+\.rs\b/g;
 const STATUS_LINE_PATTERN = /^Status:\s*(PASS|UNVERIFIED|BLOCKED|FAILED)\b/m;
@@ -97,6 +97,7 @@ export interface LaneState {
   backoffUntil: number;
   /** Slots taken off by sqlite failures that a later success may give back. */
   sqliteShrink: number;
+  lastLimitEvidence?: string | null;
 }
 
 /** First lane (in config order) with a free slot that is not backing off. */
@@ -119,7 +120,7 @@ export function applyLimitHit(lane: LaneState, now: number): void {
 }
 
 export function isLimitTail(tail: string): boolean {
-  return LIMIT_PATTERN.test(tail);
+  return limitEvidence(tail) !== null;
 }
 
 export function hasStatusLine(tail: string): boolean {

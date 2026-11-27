@@ -66,6 +66,61 @@ editing and test execution. The bridge is deliberately thin.
 - **Reliability** — timeouts, cancellation, health checks, crash detection,
   graceful shutdown, request IDs and a rotating log file.
 
+## Model health and preferences
+
+Model state is persisted beside the runs directory: by default
+`~/.cache/claude-opencode-mcp/model-health.json` and `model-prefs.json`
+(`XDG_CACHE_HOME` and `CLAUDE_OPENCODE_RUNS_DIR` are respected).
+Writes use a cross-process lock and atomic rename; detached pool supervisors
+and delegated runs update the same ledger.
+
+- `model_health` lists health and preferences; pass `model` to filter or
+  `compact: false` for all timestamps and counters.
+- `clear_model_health` clears one `model`, or all models when omitted,
+  without changing preferences.
+- `set_model_prefs` accepts partial updates: `preferred_models` (ordered),
+  `blocked_models`, `max_parallel` (a model-id-to-cap map), and `default_model`
+  (nullable). Each provided list or map replaces its previous value.
+- `delegate_task` with `model: "auto"` selects the first available preferred
+  model outside cooldown, then the default or another listed model. A fallback
+  includes `model_note`; blocked models are never used. When every candidate
+  is cooling down, the first unblocked candidate is used with a note.
+- `set_max_parallel` with `max_parallel: 1..64` changes and persists the shared
+  delegate/pool ceiling (initially `CLAUDE_OPENCODE_MAX_PARALLEL`, default 10).
+  Reducing it does not kill workers already running. Per-model caps apply
+  across delegate runs and pool lanes.
+
+Each completed attempt records success or a classified failure, a maximum
+300-character evidence excerpt, counters and cooldown. Repeated failures cool
+down a **model**, not all models in its lane: 1, 2, 4, 8, 16, then 30 minutes.
+Success resets the failure streak and cooldown. Scheduling favors alternatives
+outside cooldown. Only explicit HTTP 429, rate limit, quota, usage limit,
+too many requests, insufficient_quota or resets-at evidence counts as a provider
+limit; a generic tool error mentioning `limit` does not.
+
+`list_runs` defaults to 30 compact rows with status, age, model and error
+diagnostics; use `status`, `limit`, or `detail: true` as needed.
+`get_run` includes `error_kind` and `error_excerpt`.
+`pool_status` accepts `compact: true` for one line per lane, including ISO
+backoff time, seconds remaining and the last limit evidence. The full view
+retains the numeric `backing_off_until` for compatibility and adds
+`backing_off_until_iso`, `backing_off_seconds`, and `last_limit_evidence`.
+
+## Favourites and model selectors
+
+Favourites are an ordered list of provider-qualified model ids, stored in `~/.config/claude-opencode-mcp/favourites.json` (override with `CLAUDE_OPENCODE_FAVOURITES`). A call that omits `model` (`delegate_task`, `create_session`, `run_pool` lanes) goes to the first healthy favourite. A favourite is skipped when it is unlisted, blocked, or cooling after a quota (402/429), access (403) or auth (401) failure. A non-favourite is used only when every favourite is unhealthy, and `model_note` says so.
+
+Tools: `get_favourites`, `set_favourites` (replace), `add_favourite` (optional `position`), `remove_favourite`. `list_models` returns `favourites` (ranked) and `other` (grouped by provider).
+
+Selectors accepted wherever a model is named:
+
+- full id: `commandcode/deepseek/deepseek-v4.1-flash`
+- `model@provider`: `deepseek@commandcode`
+- `provider/partial`: `commandcode/deepseek`
+- partial name with the `provider` argument: model `deepseek`, provider `commandcode`
+
+A selector that matches more than one model returns an error listing every candidate. Nothing is guessed.
+
 ## Requirements
 
 | Component | Version |
@@ -642,4 +697,3 @@ The command runs without network access and reads the append-only files under th
 - `failed_units` in `pool_status` lists what failed; `run_pool` with `retry_failed: true` requeues them, except aborted units.
 - `run_pool` with `add_units` or new files under `units_glob` joins a live pool within 5 s. Units that exited 0 are not run again.
 - `isolate_db` is not implemented; see docs/POOL.md.
-

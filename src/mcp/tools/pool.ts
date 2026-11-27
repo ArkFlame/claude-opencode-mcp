@@ -22,7 +22,7 @@ import {
   unitPaths,
   writeControl,
 } from "../../pool/state.js";
-import { buildPoolStatus } from "../../pool/status.js";
+import { buildPoolStatus, compactPoolStatus } from "../../pool/status.js";
 import {
   listUnitFiles,
   readUnitFile,
@@ -31,8 +31,12 @@ import {
   type UnitFile,
 } from "../../pool/units.js";
 import { validateForbid } from "../../runs/brief.js";
+import { favouritesPath, readFavourites } from "../../runs/favourites.js";
+import { listModels } from "../../runs/models.js";
 import { assertModelId, assertRunName } from "../../runs/names.js";
 import { assertMutable, filterByScope, ownershipOf, type RunOwner } from "../../runs/owner.js";
+import { chooseModel } from "../../runs/routing.js";
+import { SELECTOR_SYNTAX } from "../../runs/selector.js";
 import { assertInsideRoots, defaultAllowedRoot, repoRootOf } from "../../runs/worktree.js";
 import { DEFAULT_USAGE_LIMIT, MAX_USAGE_LIMIT, usageReport } from "../../usage/stats.js";
 import { assertDiskFree, opencodeDataDir } from "../../util/disk.js";
@@ -177,13 +181,28 @@ export function registerPoolTools(server: McpServer, ctx: AppContext): void {
           .array(
             z.object({
               name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/),
-              model: z.string().min(1).max(200),
+              model: z
+                .string()
+                .min(1)
+                .max(200)
+                .optional()
+                .describe(
+                  `Model selector (see list_models). Omit to use the first healthy favourite. ${SELECTOR_SYNTAX}`,
+                ),
+              provider: z
+                .string()
+                .min(1)
+                .max(200)
+                .optional()
+                .describe("Provider for a partial model name in this lane."),
               cap: z.number().int().min(0).max(64),
             }),
           )
           .min(1)
           .max(MAX_LANES)
-          .describe("Lanes in priority order. Each has a model and a concurrency cap."),
+          .describe(
+            "Lanes in priority order. Each has a model (or the routed default) and a concurrency cap.",
+          ),
         per_file_cap: z
           .number()
           .int()
@@ -263,12 +282,25 @@ export function registerPoolTools(server: McpServer, ctx: AppContext): void {
         const cwd = await resolveWorkDir(ctx, args.cwd);
         splitUnitsGlob(args.units_glob);
         const names = new Set<string>();
+        const listed = await listModels(ctx.runSettings.binary);
+        const favourites = readFavourites(favouritesPath(ctx.env));
+        const fallback = ctx.runs.models.prefs().default_model ?? ctx.runSettings.model;
+        const laneNotes = new Map<string, string | null>();
         const lanes: LaneConfig[] = args.lanes.map((lane) => {
           assertRunName(lane.name, "lane");
           if (names.has(lane.name))
             throw new BridgeError("INVALID_ARGUMENT", `duplicate lane: ${lane.name}`);
           names.add(lane.name);
-          return { name: lane.name, model: assertModelId(lane.model), cap: lane.cap };
+          const choice = chooseModel({
+            selector: lane.model ?? null,
+            provider: lane.provider ?? null,
+            listed,
+            favourites,
+            fallback,
+            state: ctx.runs.models,
+          });
+          laneNotes.set(lane.name, choice.note);
+          return { name: lane.name, model: assertModelId(choice.model), cap: lane.cap };
         });
         const briefTemplate = readBriefTemplate(args.brief_template_path);
         const id = poolIdFor(cwd, args.units_glob);
@@ -300,6 +332,7 @@ export function registerPoolTools(server: McpServer, ctx: AppContext): void {
           staleAction: args.stale_action ?? "report",
           briefTemplate,
           runsDir: ctx.runSettings.runsDir,
+          globalMaxParallel: ctx.runs.maxParallel,
           poolDir: poolDirFor(ctx.runSettings.runsDir, id),
           createdAt: Date.now(),
           ownerId: ctx.runs.owner.id,
@@ -344,7 +377,12 @@ export function registerPoolTools(server: McpServer, ctx: AppContext): void {
           retry_failed: args.retry_failed === true,
           open_units: open.length,
           skipped_closed: units.length - open.length,
-          lanes: lanes.map((lane) => ({ name: lane.name, model: lane.model, cap: lane.cap })),
+          lanes: lanes.map((lane) => ({
+            name: lane.name,
+            model: lane.model,
+            cap: lane.cap,
+            model_note: laneNotes.get(lane.name) ?? null,
+          })),
           per_file_cap: config.perFileCap,
           timeout_s: config.timeoutMs / 1000,
           next: "Call pool_status with pool_id to follow progress.",
@@ -359,6 +397,7 @@ export function registerPoolTools(server: McpServer, ctx: AppContext): void {
       description:
         "Per-lane running, done, failed, provider hits and average seconds, queued count, stale workers (log idle over 300 s) and an ETA from the last 10 minutes of completions. Read-only.",
       inputSchema: {
+        compact: z.boolean().optional().describe("One line per lane instead of full pool rows."),
         pool_id: POOL_ID.optional(),
         limit: z
           .number()
@@ -376,7 +415,11 @@ export function registerPoolTools(server: McpServer, ctx: AppContext): void {
         const me = ctx.runs.owner;
         if (args.pool_id) {
           const dir = poolDirFor(ctx.runSettings.runsDir, args.pool_id);
-          return { ...buildPoolStatus(dir), ...poolOwnership(dir, me) };
+          const status = buildPoolStatus(dir);
+          return {
+            ...(args.compact ? compactPoolStatus(status) : status),
+            ...poolOwnership(dir, me),
+          };
         }
         const scope = args.scope ?? "mine";
         const dirs = listPoolDirs(ctx.runSettings.runsDir)
@@ -392,7 +435,11 @@ export function registerPoolTools(server: McpServer, ctx: AppContext): void {
           totals.stale += pool.stale_workers.length;
           totals.lane_cap += pool.lanes.reduce((sum, lane) => sum + lane.effective_cap, 0);
         }
-        return { scope, totals: { ...totals, slots_in_use: totals.running }, pools };
+        return {
+          scope,
+          totals: { ...totals, slots_in_use: totals.running },
+          pools: args.compact ? pools.map(compactPoolStatus) : pools,
+        };
       }),
   );
 

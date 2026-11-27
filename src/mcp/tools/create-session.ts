@@ -1,6 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { prepareRun } from "../../opencode/setup.js";
+import { favouritesPath, readFavourites } from "../../runs/favourites.js";
+import { listModels } from "../../runs/models.js";
+import { chooseModel } from "../../runs/routing.js";
+import { SELECTOR_SYNTAX } from "../../runs/selector.js";
 import { requestId } from "../../util/text.js";
 import type { AppContext } from "../execute.js";
 import { createDelegatedSession, defaultSessionTitle } from "../session-utils.js";
@@ -24,7 +28,15 @@ export function registerCreateSession(server: McpServer, ctx: AppContext): void 
           .string()
           .max(200)
           .optional()
-          .describe('Override the model, e.g. "deepseek/deepseek-v4-pro".'),
+          .describe(
+            `Model selector. Omit it to use the first healthy favourite (see list_models). ${SELECTOR_SYNTAX}`,
+          ),
+        provider: z
+          .string()
+          .min(1)
+          .max(200)
+          .optional()
+          .describe("Provider for a partial model name, e.g. commandcode with model deepseek."),
         title: z.string().max(500).optional().describe("Human-readable session title."),
         allow_edits: z
           .boolean()
@@ -41,16 +53,26 @@ export function registerCreateSession(server: McpServer, ctx: AppContext): void 
       cwd: string;
       agent?: string;
       model?: string;
+      provider?: string;
       title?: string;
       allow_edits?: boolean;
       allow_bash?: boolean;
     }) => {
       const rid = requestId();
       try {
+        const prefs = ctx.runs.models.prefs();
+        const choice = chooseModel({
+          selector: args.model ?? null,
+          provider: args.provider,
+          listed: await listModels(ctx.runSettings.binary),
+          favourites: readFavourites(favouritesPath(ctx.env)),
+          fallback: prefs.default_model ?? ctx.runSettings.model,
+          state: ctx.runs.models,
+        });
         const prepared = await prepareRun(ctx, {
           cwd: args.cwd,
           agent: args.agent,
-          model: args.model,
+          model: choice.model,
           ...(args.allow_edits !== undefined ? { allowEdits: args.allow_edits } : {}),
           ...(args.allow_bash !== undefined ? { allowBash: args.allow_bash } : {}),
         });
@@ -64,6 +86,7 @@ export function registerCreateSession(server: McpServer, ctx: AppContext): void 
           cwd: session.cwd,
           agent: session.agent,
           model: session.model,
+          model_note: choice.note,
           title: session.title,
           status: session.status,
           can_edit: session.canEdit ?? prepared.capabilities.canEdit,
