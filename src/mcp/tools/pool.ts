@@ -150,6 +150,7 @@ export function registerPoolTools(server: McpServer, ctx: AppContext): void {
       title: "Start a shared-checkout unit pool",
       description: [
         "Run one OpenCode worker per open unit file (a file that still contains `marker`) in a shared checkout, with lanes of models and per-lane caps.",
+        "After launching, call wait_pool with the pool_id and let it block; do not end your turn or repeat your goal while the pool runs. Read results as units finish.",
         "Units whose `<unit>.exit` is 0 are skipped. Units naming the same exclusive .rs file never run together; generic and hub files are capped by per_file_cap.",
         "The pool runs in a detached supervisor, so it survives this MCP server. Calling again with the same units_glob and cwd adopts the live pool.",
         "The supervisor rescans units_glob every 5 s, so new open unit files join the pool without a new call; add_units adds explicit paths. A unit with exit 0 is never run again.",

@@ -114,7 +114,7 @@ export function registerRunTools(server: McpServer, ctx: AppContext): void {
         return {
           scope,
           summary_line: summaryLine(all, ctx.runs.maxParallel),
-          slots: slotsView(ctx.runs.store.list(), ctx.runs.queuedCount(), ctx.runs.slotSettings),
+          slots: slotsView(scope === "all" ? ctx.runs.store.list() : all, ctx.runs.queuedCount(), ctx.runs.slotSettings),
           ...(scope === "all" ? { owners: summarizeOwners(all, me) } : {}),
           runs: rows,
         };
@@ -173,7 +173,7 @@ export function registerRunTools(server: McpServer, ctx: AppContext): void {
         return {
           run_id: settled.id,
           status: settled.status,
-          summary_line: summaryLine(ctx.runs.reconcile(), ctx.runs.maxParallel),
+          summary_line: summaryLine(filterByScope(ctx.runs.reconcile(), "mine", ctx.runs.owner), ctx.runs.maxParallel),
         };
       }),
   );
@@ -212,7 +212,7 @@ export function registerRunTools(server: McpServer, ctx: AppContext): void {
           ...result,
           scope,
           pools_stopped: poolsStopped,
-          summary_line: summaryLine(ctx.runs.reconcile(), ctx.runs.maxParallel),
+          summary_line: summaryLine(filterByScope(ctx.runs.reconcile(), "mine", ctx.runs.owner), ctx.runs.maxParallel),
         };
       }),
   );
@@ -256,7 +256,7 @@ export function registerRunTools(server: McpServer, ctx: AppContext): void {
           pending: waited.pending,
           unknown: waited.unknown,
           timed_out: waited.timed_out,
-          slots: slotsView(ctx.runs.reconcile(), ctx.runs.queuedCount(), ctx.runs.slotSettings),
+          slots: slotsView(filterByScope(ctx.runs.reconcile(), "mine", ctx.runs.owner), ctx.runs.queuedCount(), ctx.runs.slotSettings),
           refill_hint:
             waited.finished.length > 0
               ? "Start the next queued task now, then wait again."
