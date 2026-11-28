@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Server instructions now tell the orchestrator how to listen for results: block on `wait_any` or `wait_pool`, never poll with a shell loop.
 
+## [1.8.0] - 2026-11-27
+### Added
+- `delegate_task` returns a `next_step` field: while the run is queued or running it tells the orchestrator to start Claude Code's Monitor tool with `monitor.command` (notified when the run ends) and not to poll; a finished run says to read the result and call `get_diff` for coders.
+- Agent prompts (`agents/deepseek-*.md`) carry a "Brief contract": the agent checks each acceptance criterion and reports MET or UNMET with evidence.
+### Changed
+- Server instructions rewritten to about 280 words: a tool-choice list (delegate_task, run_pool, create_session), brief-first launches, role-based agent choice, no polling or sleeping, and no wait_any when Monitor is available.
+- Research note: Claude Code 2.1.332 contains MCP task-result handling but no request-side task augmentation for legacy-protocol servers (no `ttl` builder, `taskSupport` never read), so this release does not use MCP Tasks.
+
 ## [1.7.0] - 2026-11-19
 ### Added
 - Atomic, persisted model health ledger with failure evidence and per-model exponential cooldowns (1 minute to 30 minutes), reset by success.

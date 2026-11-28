@@ -344,6 +344,41 @@ This session's owner identity (`id`, `label`, `pid`, `ppid`), the number of runs
 Lists the built-in agents plus project-local agents from
 `.claude-opencode/agents/`, with `read_only`, `can_edit`, `can_run_bash` flags.
 
+## Using with Claude Code
+
+Claude Code is the orchestrator. The pattern that works:
+
+| Need | Call |
+| --- | --- |
+| One outcome in one directory (edit, review, test, research) | `delegate_task` |
+| A batch of independent unit files | `run_pool`, then `pool_status` |
+| A multi-turn conversation that must keep context | `create_session` + `send_message` |
+
+1. Brief every agent with acceptance criteria first:
+
+   ```
+   Outcome: <one sentence>
+   Files: <paths to edit or read>
+   Acceptance: <checks that must pass, e.g. `npm test` exit 0>
+   Report: <what to return; MET/UNMET per criterion>
+   ```
+
+2. Choose the agent by role: `deepseek-coder` edits, `deepseek-tester` runs
+   tests, `deepseek-reviewer` and `deepseek-researcher` are read-only.
+3. Pass `cwd` (or a `create_worktree` path) for every coder run.
+4. `delegate_task` returns at once with `next_step` and `monitor.command`. Start
+   Claude Code's Monitor tool with that command; it notifies you when the run
+   ends. No polling, no sleep loops, and do not end the turn while runs are
+   queued or running. Without Monitor, call `wait_any` with the run ids until
+   none are queued or running.
+5. Read each finished run with `get_run`. For coders, call `get_diff` before
+   reporting what changed.
+6. Abort stale runs with `abort_run`; `abort_all` only when asked. Check
+   `list_runs` before declaring the fleet idle.
+7. Use `shared=true` only when the user asks for a shared checkout. Route bulk
+   work to favourites or smaller models instead of running large models one
+   after another.
+
 ## Agents
 
 | Agent | Purpose | Edit default | Shell default |
