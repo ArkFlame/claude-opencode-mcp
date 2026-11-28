@@ -270,11 +270,11 @@ async function delegate(
       fallback: prefs.default_model ?? settings.model,
       state: ctx.runs.models,
     });
-  // Probe the routed model with one 10 s message before launching; a dead favourite is cooled and the next one is used.
+  // Probe the routed model with one message (OPENCODE_MCP_PROBE_TIMEOUT_MS, default 30 s; `opencode run` boots the full user config, which alone can take 8 s) before launching; a dead favourite is cooled and the next one is used.
   const resolved =
     ctx.env.OPENCODE_MCP_PROBE === "0"
       ? route()
-      : await chooseProbed(route, ctx.runs.models, cliProbe(settings.binary ?? "opencode"));
+      : await chooseProbed(route, ctx.runs.models, cliProbe(settings.binary ?? "opencode", probeTimeoutMs(ctx.env)));
   if (prefs.blocked_models.includes(resolved.model))
     throw new BridgeError("INVALID_ARGUMENT", `Model is blocked: ${resolved.model}`);
 
@@ -373,4 +373,9 @@ async function delegate(
     summary_line: summaryLine(filterByScope(records, "mine", ctx.runs.owner), maxParallel),
     row: runRow(current),
   });
+}
+
+function probeTimeoutMs(env: Record<string, string | undefined>) {
+  const value = Number(env.OPENCODE_MCP_PROBE_TIMEOUT_MS)
+  return Number.isFinite(value) && value >= 1000 ? value : 30_000
 }
