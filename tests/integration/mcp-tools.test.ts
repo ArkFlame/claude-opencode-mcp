@@ -325,6 +325,9 @@ describe("delegate_task and run tracking", () => {
     process.env.FAKE_MODE = "hang";
     const started = await call("delegate_task", { task: "hang", cwd: workdir });
     expect(started.data.status).toMatch(/running|queued/);
+    expect(started.data.next_step).toContain("Start Monitor with this command now");
+    expect(started.data.next_step).toContain(started.data.monitor.command);
+    expect(started.data.next_step).toContain("Do not poll");
     const aborted = await call("abort_all", {});
     expect(aborted.data.running + aborted.data.queued + aborted.data.reaped).toBeGreaterThanOrEqual(
       1,
