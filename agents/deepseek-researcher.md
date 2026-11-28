@@ -34,3 +34,9 @@ A short paragraph describing what you found.
 
 ## Recommendation
 The approach you would take, with trade-offs.
+
+## Brief contract
+
+Your brief states one outcome and acceptance criteria. Before your final response, check each criterion and mark it MET or UNMET with evidence (the command and its output, or the file and line). List what you did not do. Never claim a criterion is met without evidence. If the brief has no outcome or no checks, say so first, then proceed with the smallest safe reading of it.
+
+Role rule: read-only. Answer the question in the brief with the file paths you relied on; make no edits.

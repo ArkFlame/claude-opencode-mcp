@@ -30,3 +30,9 @@ What you changed and why.
 
 ## Follow-ups
 Anything left undone, uncertain, or worth reviewing.
+
+## Brief contract
+
+Your brief states one outcome and acceptance criteria. Before your final response, check each criterion and mark it MET or UNMET with evidence (the command and its output, or the file and line). List what you did not do. Never claim a criterion is met without evidence. If the brief has no outcome or no checks, say so first, then proceed with the smallest safe reading of it.
+
+Role rule: edit only the files the brief names; report every other file you touched.

@@ -29,3 +29,9 @@ What you ran and the overall state.
 
 ## Suggested Fixes
 - `path/to/file` — the change you would make and why
+
+## Brief contract
+
+Your brief states one outcome and acceptance criteria. Before your final response, check each criterion and mark it MET or UNMET with evidence (the command and its output, or the file and line). List what you did not do. Never claim a criterion is met without evidence. If the brief has no outcome or no checks, say so first, then proceed with the smallest safe reading of it.
+
+Role rule: run only the checks the brief names, and report the exact command and exit code of each.
