@@ -9,7 +9,8 @@ import {
   summarizeEvent,
 } from "./log.js";
 
-export const HEARTBEAT_MS = 60_000;
+/** Heartbeat lines are OFF by default (each one wakes the orchestrator for nothing); set OPENCODE_MCP_EVENTS_HEARTBEAT_MS=60000 to opt in. */
+export const HEARTBEAT_MS = Number(process.env.OPENCODE_MCP_EVENTS_HEARTBEAT_MS ?? 0) || 0;
 const POLL_MS = 500;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 
@@ -25,7 +26,7 @@ export interface FollowOptions {
 
 /**
  * Print each event as it lands and return 0 at the first terminal event (pool_done, pool_stopped
- * or run_done). A heartbeat line every minute says the watch is alive while nothing finishes.
+ * or run_done). Silent until an event lands; a heartbeat line is printed only when heartbeatMs > 0.
  */
 export async function followEvents(options: FollowOptions): Promise<number> {
   const heartbeatMs = options.heartbeatMs ?? HEARTBEAT_MS;
@@ -36,10 +37,10 @@ export async function followEvents(options: FollowOptions): Promise<number> {
     const read = readEventsFrom(options.file, offset);
     offset = read.offset;
     for (const event of read.events) {
-      options.out(summarizeEvent(event));
+      if (event.type !== "run_started") options.out(summarizeEvent(event)); // start is noise: notify on result, failure or timeout only
       if (isTerminalEvent(event.type)) return 0;
     }
-    if (Date.now() - lastBeat >= heartbeatMs) {
+    if (heartbeatMs > 0 && Date.now() - lastBeat >= heartbeatMs) {
       lastBeat = Date.now();
       options.out(
         `${new Date(lastBeat).toISOString().slice(11, 19)} heartbeat ${options.snapshot()}`,

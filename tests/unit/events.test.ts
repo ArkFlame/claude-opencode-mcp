@@ -85,7 +85,7 @@ describe("events command", () => {
     const lines: string[] = [];
     const code = await runEventsCommand({ run: "r1", runsDir: runs, out: (l) => lines.push(l) });
     expect(code).toBe(0);
-    expect(lines.map((line) => line.slice(9))).toEqual(["run r1 started", "run r1 done"]);
+    expect(lines.map((line) => line.slice(9))).toEqual(["run r1 done"]);
   });
 
   it("prints a heartbeat while nothing finishes and stops on abort", async () => {

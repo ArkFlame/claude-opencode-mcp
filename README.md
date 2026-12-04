@@ -713,7 +713,7 @@ For large backlogs of small edits in one shared checkout, see [docs/POOL.md](doc
 ### How an orchestrator monitors workers
 1. Start a run with `delegate_task` or a pool with `run_pool`. The result has `monitor.command`.
 2. Pass that command to Claude Code's Monitor tool. Each line of output becomes one notification.
-3. A `heartbeat` line every 60 s shows running, queued, done, failed and stale counts. Silence means nothing finished, not that the watch is broken.
+3. Quiet by default: the stream prints nothing at start and no heartbeat. A line appears only when the run or pool finishes (`completed`, `failed`, `timeout`, `aborted`, with the error text) or a pool event lands, so each notification means something happened. Opt in to count lines with `OPENCODE_MCP_EVENTS_HEARTBEAT_MS=60000`.
 4. The stream ends at `pool_done` (or `run_done`, or `pool_stopped`). Nothing needs to be polled.
 5. For a blocking wait instead, call `wait_pool` with `until` and pass the returned `cursor` as `since` on the next call.
 

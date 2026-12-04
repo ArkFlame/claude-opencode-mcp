@@ -138,7 +138,7 @@ async function main(): Promise<void> {
   program
     .command("events")
     .description(
-      "follow one pool (--pool) or run (--run): one line per event, a heartbeat each minute, exits when it finishes",
+      "follow one pool (--pool) or run (--run): one line per event (no heartbeat unless OPENCODE_MCP_EVENTS_HEARTBEAT_MS is set), exits when it finishes",
     )
     .option("--pool <id>", "pool id to follow")
     .option("--run <id>", "run id to follow")
