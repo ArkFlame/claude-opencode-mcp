@@ -17,6 +17,7 @@ export type ErrorKind =
   | "spawn"
   | "exit"
   | "worker_lost"
+  | "out_of_usage"
   | "unknown";
 
 const FULL_PATTERN = /SQLITE_FULL|ENOSPC|disk full|database or disk is full|no space left/i;
@@ -48,7 +49,7 @@ export function extractErrorLine(text: string): string | null {
 
 /** error_kind for a finished run, from its end reason and raw error text. */
 export function runErrorKind(input: {
-  end: "exit" | "timeout" | "idle" | "aborted" | "spawn-error";
+  end: "exit" | "timeout" | "idle" | "aborted" | "spawn-error" | "limit";
   exitCode: number | null;
   rawError: string | null;
   done: boolean;
@@ -58,6 +59,8 @@ export function runErrorKind(input: {
   if (input.end === "timeout") return "timeout";
   if (input.end === "idle") return "idle";
   if (input.end === "spawn-error") return "spawn";
+  // Classified from the text by the caller (out_of_usage or rate limit); no kind of its own.
+  if (input.end === "limit") return "unknown";
   const sqlite = input.rawError ? classifySqlite(input.rawError) : null;
   if (sqlite) return sqlite;
   if (input.exitCode === null) return "unknown";

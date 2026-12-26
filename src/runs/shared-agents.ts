@@ -33,7 +33,8 @@ export function globalAgentsDir(env: NodeJS.ProcessEnv = process.env): string {
 /** Render one agent as OpenCode markdown. Frontmatter values are JSON, which is valid YAML. */
 export function renderAgentMarkdown(entry: AgentEntry): string {
   const front: string[] = [];
-  if (entry.description !== undefined) front.push(`description: ${JSON.stringify(entry.description)}`);
+  if (entry.description !== undefined)
+    front.push(`description: ${JSON.stringify(entry.description)}`);
   front.push(`mode: ${entry.mode ?? "all"}`);
   if (entry.temperature !== undefined) front.push(`temperature: ${entry.temperature}`);
   if (entry.permission !== undefined) front.push(`permission: ${JSON.stringify(entry.permission)}`);

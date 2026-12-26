@@ -88,3 +88,13 @@ describe("ramp env", () => {
     expect(() => rampConfigFromEnv({ CLAUDE_OPENCODE_RAMP_STEP: "0" })).toThrow();
   });
 });
+
+describe("ramp clock with live runs of other sessions", () => {
+  it("grows the cap when the gate starts while more runs than the initial cap are live", () => {
+    const gate = new RampGate(CONFIG);
+    // Nine foreign runs are live (above the initial cap of 8) at the first request: the clock starts
+    // now, so the cap grows after one interval instead of staying at 8 forever.
+    expect(gate.admitAt(1_000_000, 9, 16)).toBe(1_020_000);
+    expect(gate.admitAt(1_020_000, 9, 16)).toBeNull();
+  });
+});

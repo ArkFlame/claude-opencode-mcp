@@ -6,7 +6,13 @@ import { appendEvent, eventsFileForRun } from "../events/log.js";
 import type { Logger } from "../util/logger.js";
 import { type AttemptResult, KILL_GRACE_MS, runAttempt } from "./attempt.js";
 import { runErrorKind } from "./errors.js";
-import { classifyFailure, type ModelPrefs, ModelState } from "./health.js";
+import {
+  classifyFailure,
+  limitEvidence,
+  type ModelPrefs,
+  ModelState,
+  modelUsable,
+} from "./health.js";
 import { foreignCwdHolder } from "./lock.js";
 import { createRunOwner, type OwnerScope, ownershipOf, type RunOwner } from "./owner.js";
 import {
@@ -18,6 +24,7 @@ import {
   transientBackoffMs,
 } from "./ramp.js";
 import type { RunSettings } from "./settings.js";
+import { materializeSharedAgents, sharedBackendEnabled } from "./shared-agents.js";
 import {
   isProcessAlive,
   isTerminal,
@@ -27,7 +34,6 @@ import {
   type RunStatus,
   type RunStore,
 } from "./store.js";
-import { materializeSharedAgents, sharedBackendEnabled } from "./shared-agents.js";
 import { readLogTail } from "./view.js";
 
 /** A run may outlive its own deadline by this much before the reaper treats it as stuck. */
@@ -45,6 +51,11 @@ function nextWaitTick(tick: number, woke: boolean): number {
   return woke ? WAIT_TICK_MS : Math.min(tick * 2, WAIT_TICK_MAX_MS);
 }
 
+/** True when an attempt ended on a provider limit (rate limit or out of usage). */
+function limitHit(result: AttemptResult): boolean {
+  return result.end === "limit" || limitEvidence(result.errorMessage ?? "") !== null;
+}
+
 export interface SubmitInput {
   name: string;
   prompt: string;
@@ -59,6 +70,8 @@ export interface SubmitInput {
   idleMs: number;
   /** Longest a run may wait queued before it is reaped. Defaults to DEFAULT_QUEUE_TTL_MS. */
   queueTtlMs?: number;
+  /** Ordered models to move to when the run hits a usage or rate limit (1.9.0+). */
+  fallbackModels?: string[];
 }
 
 interface Job {
@@ -252,6 +265,9 @@ export class RunManager {
       timeout_ms: input.timeoutMs,
       idle_ms: input.idleMs,
       queue_ttl_ms: input.queueTtlMs ?? DEFAULT_QUEUE_TTL_MS,
+      fallback_models: input.fallbackModels ?? [],
+      attempted_models: [],
+      usage_limit: null,
     };
     this.store.save(record);
     this.queue.push({ record, input, abort: new AbortController(), lastPersist: 0 });
@@ -302,6 +318,7 @@ export class RunManager {
   }
 
   private pump(): void {
+    this.rerouteBlocked();
     const foreign = this.foreignRuns();
     const max = this.maxParallel;
     let running = foreign.filter(isLiveRun).length;
@@ -356,84 +373,93 @@ export class RunManager {
     const maxAttempts = this.options.settings.retry ? 2 : 1;
     let result: AttemptResult | null = null;
     try {
-      let transientRetries = 0;
-      for (let attempt = 1; ; attempt += 1) {
-        record.attempts = attempt;
-        record.status = "running";
-        record.started = Date.now();
-        record.last_activity = record.started;
-        appendEvent(eventsFileForRun(this.store.dir, record.id), "run_started", {
-          run_id: record.id,
-          attempt,
-        });
-        record.pid = null;
-        record.pgid = null;
-        record.error = null;
-        this.persist(record);
-        const env: NodeJS.ProcessEnv = { ...process.env };
-        // One shared backend when the agent profiles can be served from the global config;
-        // otherwise a private server that gets them through OPENCODE_CONFIG_CONTENT.
-        const shared =
-          sharedBackendEnabled() &&
-          (!input.agentConfig || materializeSharedAgents(input.agentConfig));
-        if (input.agentConfig && !shared) env.OPENCODE_CONFIG_CONTENT = input.agentConfig;
-        result = await runAttempt(
-          {
-            command: this.options.settings.binary,
-            args: buildRunArgs({
-              model: input.model,
-              agent: input.agent,
-              title: `${input.name} (${record.id})`,
-              promptFile: record.prompt_file,
-              standalone: !shared,
-            }),
-            cwd: input.cwd,
-            env,
-            logFile: record.log_file,
-          },
-          { timeoutMs: input.timeoutMs, idleMs: input.idleMs },
-          {
-            onSpawn: (pid) => {
-              record.pid = pid;
-              record.pgid = pid;
-              this.persist(record);
+      // One pass per model. A provider limit moves the run to the next fallback model in the
+      // same working directory; the last pass's result is final.
+      for (;;) {
+        let transientRetries = 0;
+        for (let attempt = 1; ; attempt += 1) {
+          record.attempts = attempt;
+          record.status = "running";
+          record.started = Date.now();
+          record.last_activity = record.started;
+          appendEvent(eventsFileForRun(this.store.dir, record.id), "run_started", {
+            run_id: record.id,
+            attempt,
+          });
+          record.pid = null;
+          record.pgid = null;
+          record.error = null;
+          this.persist(record);
+          const env: NodeJS.ProcessEnv = { ...process.env };
+          // One shared backend when the agent profiles can be served from the global config;
+          // otherwise a private server that gets them through OPENCODE_CONFIG_CONTENT.
+          const shared =
+            sharedBackendEnabled() &&
+            (!input.agentConfig || materializeSharedAgents(input.agentConfig));
+          if (input.agentConfig && !shared) env.OPENCODE_CONFIG_CONTENT = input.agentConfig;
+          result = await runAttempt(
+            {
+              command: this.options.settings.binary,
+              args: buildRunArgs({
+                model: input.model,
+                agent: input.agent,
+                title: `${input.name} (${record.id})`,
+                promptFile: record.prompt_file,
+                standalone: !shared,
+              }),
+              cwd: input.cwd,
+              env,
+              logFile: record.log_file,
             },
-            onActivity: (line, at) => {
-              record.last_activity = at;
-              if (line) record.last_line = line;
-              if (at - job.lastPersist >= PERSIST_THROTTLE_MS) {
-                job.lastPersist = at;
+            { timeoutMs: input.timeoutMs, idleMs: input.idleMs },
+            {
+              onSpawn: (pid) => {
+                record.pid = pid;
+                record.pgid = pid;
                 this.persist(record);
-              }
+              },
+              onActivity: (line, at) => {
+                record.last_activity = at;
+                if (line) record.last_line = line;
+                if (at - job.lastPersist >= PERSIST_THROTTLE_MS) {
+                  job.lastPersist = at;
+                  this.persist(record);
+                }
+              },
             },
-          },
-          job.abort.signal,
-        );
-        if (job.abort.signal.aborted) break;
-        if (isTransientError(result.errorMessage)) {
-          this.ramp.noteTransient(Date.now());
-          if (transientRetries < TRANSIENT_MAX_RETRIES) {
-            transientRetries += 1;
-            const delay = transientBackoffMs(transientRetries);
-            this.options.logger.warn("transient opencode error; retrying", {
-              run_id: record.id,
-              attempt,
-              retry: transientRetries,
-              delay_ms: delay,
-            });
-            await sleepUnlessAborted(delay, job.abort.signal);
-            if (job.abort.signal.aborted) break;
-            continue;
+            job.abort.signal,
+          );
+          if (job.abort.signal.aborted) break;
+          if (result.end !== "limit" && isTransientError(result.errorMessage)) {
+            this.ramp.noteTransient(Date.now());
+            if (transientRetries < TRANSIENT_MAX_RETRIES) {
+              transientRetries += 1;
+              const delay = transientBackoffMs(transientRetries);
+              this.options.logger.warn("transient opencode error; retrying", {
+                run_id: record.id,
+                attempt,
+                retry: transientRetries,
+                delay_ms: delay,
+              });
+              await sleepUnlessAborted(delay, job.abort.signal);
+              if (job.abort.signal.aborted) break;
+              continue;
+            }
           }
+          if (result.end !== "exit" || result.text || attempt - transientRetries >= maxAttempts) {
+            break;
+          }
+          this.options.logger.warn("run ended without a final reply", {
+            run_id: record.id,
+            attempt,
+            exit_code: result.exitCode,
+          });
         }
-        if (result.end !== "exit" || result.text || attempt - transientRetries >= maxAttempts) {
-          break;
-        }
-        this.options.logger.warn("run ended without a final reply", {
-          run_id: record.id,
-          attempt,
-          exit_code: result.exitCode,
-        });
+        if (job.abort.signal.aborted || !limitHit(result)) break;
+        const next = this.nextFallback(job);
+        if (!next) break;
+        this.switchModel(job, next, result);
+        result = null;
       }
     } catch (error) {
       result = {
@@ -487,10 +513,14 @@ export class RunManager {
     const failure = classifyFailure(evidence, status === "timeout");
     if (status !== "done" && status !== "aborted") {
       record.error_excerpt = failure.excerpt;
-      if (["rate_limit", "quota", "auth", "model_disabled_403", "other"].includes(failure.kind))
+      if (failure.kind === "quota") record.error_kind = "out_of_usage";
+      else if (["rate_limit", "auth", "model_disabled_403", "other"].includes(failure.kind))
         record.error_kind = failure.kind;
     }
     this.noteHealth(record, evidence);
+    if (record.error_kind === "out_of_usage") this.describeUsageLimit(job);
+    const attempted = record.attempted_models ?? [];
+    if (attempted.at(-1) !== record.model) record.attempted_models = [...attempted, record.model];
     appendEvent(eventsFileForRun(this.store.dir, record.id), "run_done", {
       run_id: record.id,
       status: record.status,
@@ -678,6 +708,117 @@ export class RunManager {
     this.persist(record);
     this.events.emit("finished", record.id);
   }
+  /** The next fallback model this run has not tried that can take work now. */
+  private nextFallback(job: Job): string | null {
+    const prefs = this.models.prefs();
+    const tried = new Set([...(job.record.attempted_models ?? []), job.input.model]);
+    return (
+      (job.input.fallbackModels ?? []).find(
+        (model) => !tried.has(model) && modelUsable(model, this.models, prefs),
+      ) ?? null
+    );
+  }
+
+  /** Move a run to `next` after its model hit a limit. The same working directory continues. */
+  private switchModel(job: Job, next: string, result: AttemptResult): void {
+    const { record, input } = job;
+    const from = input.model;
+    const evidence = [result.errorMessage, readLogTail(record.log_file)].filter(Boolean).join("\n");
+    try {
+      this.models.record(from, false, evidence, Date.now(), false);
+    } catch (error) {
+      this.options.logger.warn("failed to persist model health", { error: String(error) });
+    }
+    const block = this.models.usageBlock(from);
+    const why = block
+      ? `out of usage${block.reset_at ? ` until ${block.reset_at}` : ""}`
+      : "rate limited";
+    record.attempted_models = [...(record.attempted_models ?? []), from];
+    if (block) record.usage_limit = { ...block, next_model: next };
+    input.model = next;
+    record.model = next;
+    record.model_note = `${from} is ${why}; continued on ${next} in the same working directory`;
+    record.prompt_file = this.continuationPrompt(job, from, why);
+    appendEvent(eventsFileForRun(this.store.dir, record.id), "model_switch", {
+      run_id: record.id,
+      from,
+      to: next,
+      reason: why,
+    });
+    this.options.logger.warn("run switched to a fallback model", {
+      run_id: record.id,
+      from,
+      to: next,
+      reason: why,
+    });
+    this.persist(record);
+  }
+
+  /** The original task with a note that the previous model may already have changed the worktree. */
+  private continuationPrompt(job: Job, from: string, why: string): string {
+    const { record } = job;
+    const original = fs.readFileSync(path.join(this.store.dir, `${record.id}.prompt.md`), "utf8");
+    const note = [
+      `The previous model (${from}) stopped because it is ${why}. You are continuing this same task in the same working directory.`,
+      "Work from that attempt may already be in the directory: if it is a git repository, run `git status` and `git diff` first, keep what is correct, finish what is missing, and do not redo finished work.",
+      "",
+      "",
+    ].join("\n");
+    const file = path.join(
+      this.store.dir,
+      `${record.id}.fallback-${(record.attempted_models ?? []).length}.prompt.md`,
+    );
+    fs.writeFileSync(file, `${note}${original}`, { mode: 0o600 });
+    return file;
+  }
+
+  /** Put the out-of-usage block into the run record: model, provider, reset time, next model. */
+  private describeUsageLimit(job: Job): void {
+    const { record, input } = job;
+    const block = this.models.usageBlock(record.model);
+    if (!block) return;
+    const prefs = this.models.prefs();
+    const next =
+      (input.fallbackModels ?? []).find(
+        (model) => model !== record.model && modelUsable(model, this.models, prefs),
+      ) ?? null;
+    record.usage_limit = { ...block, next_model: next };
+    record.error =
+      `out_of_usage: ${block.model} is out of usage (provider ${block.provider})` +
+      (block.reset_at
+        ? `; provider reset at ${block.reset_at}`
+        : `; blocked until ${block.until}`) +
+      (next ? `; next available model: ${next}` : "; no fallback model available");
+  }
+
+  /** Queued runs whose model went out of usage while they waited move on or fail with the reason. */
+  private rerouteBlocked(): void {
+    for (const job of [...this.queue]) {
+      const block = this.models.usageBlock(job.input.model);
+      if (!block) continue;
+      const next = this.nextFallback(job);
+      if (next) {
+        job.record.attempted_models = [...(job.record.attempted_models ?? []), job.input.model];
+        job.record.model_note = `${job.input.model} is out of usage until ${block.until}; queued run moved to ${next}`;
+        job.input.model = next;
+        job.record.model = next;
+        this.persist(job.record);
+        continue;
+      }
+      this.queue.splice(this.queue.indexOf(job), 1);
+      this.finalize(job, {
+        end: "limit",
+        exitCode: null,
+        signal: null,
+        text: "",
+        errorMessage: `${block.model} is out of usage until ${block.until}: ${block.excerpt}`,
+        lastLine: null,
+        pid: null,
+        pgid: null,
+      });
+    }
+  }
+
   private noteHealth(record: RunRecord, text: string): void {
     try {
       this.models.record(

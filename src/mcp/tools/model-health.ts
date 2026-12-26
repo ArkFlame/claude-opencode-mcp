@@ -36,6 +36,7 @@ export function registerModelHealthTools(server: McpServer, ctx: AppContext): vo
                   last_failure_kind: health.last_failure_kind,
                   last_failure_excerpt: health.last_failure_excerpt,
                   cooldown_until: health.cooldown_until,
+                  usage_block: health.usage_block ?? null,
                 },
           ),
         prefs: state.prefs(),

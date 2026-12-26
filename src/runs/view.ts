@@ -50,6 +50,8 @@ export function runDetail(
     agent: record.agent,
     model: record.model,
     model_note: record.model_note,
+    attempted_models: record.attempted_models ?? [],
+    usage_limit: record.usage_limit ?? null,
     cwd: record.cwd,
     branch: record.branch,
     attempts: record.attempts,

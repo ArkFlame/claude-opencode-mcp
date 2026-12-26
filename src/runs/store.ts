@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { UsageBlock } from "./health.js";
 
 export const RUN_STATUSES = [
   "queued",
@@ -65,6 +66,12 @@ export interface RunRecord {
   idle_ms?: number | null;
   /** Queued runs expire after this many ms without starting (1.6.0+). */
   queue_ttl_ms?: number | null;
+  /** Models that ran this run, in order, when it switched to a fallback model (1.9.0+). */
+  attempted_models?: string[];
+  /** Set when the run ended because its model was out of usage: provider, reset time, block (1.9.0+). */
+  usage_limit?: (UsageBlock & { next_model: string | null }) | null;
+  /** Ordered fallback models for this run; a usage or rate-limit failure moves to the next (1.9.0+). */
+  fallback_models?: string[];
 }
 
 /** Persists one JSON file per run under the runs directory. Writes are atomic (tmp + rename). */

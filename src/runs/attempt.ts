@@ -2,6 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import fs from "node:fs";
 import { IDLE_CONFIRM_MS } from "../pool/core.js";
 import { stripAnsi } from "../util/text.js";
+import { LIMIT_PATTERN } from "./health.js";
 import { killProcessGroup } from "./store.js";
 
 /** Grace between SIGTERM and SIGKILL for the whole process group. */
@@ -24,7 +25,20 @@ export interface AttemptLimits {
   confirmMs?: number;
 }
 
-export type AttemptEnd = "exit" | "timeout" | "idle" | "aborted" | "spawn-error";
+/**
+ * "limit": the provider reported a rate limit or exhausted usage; the attempt is stopped at once
+ * instead of letting OpenCode retry silently until the idle timeout.
+ */
+export type AttemptEnd = "exit" | "timeout" | "idle" | "aborted" | "spawn-error" | "limit";
+
+/** Event types whose text can carry a provider limit error; model text and tool output cannot. */
+const LIMIT_EVENT_TYPES = new Set([
+  "error",
+  "retry",
+  "session.error",
+  "session.retry",
+  "session.status",
+]);
 
 export interface AttemptResult {
   end: AttemptEnd;
@@ -185,6 +199,13 @@ export function runAttempt(
       Math.max(20, Math.min(1_000, Math.floor(limits.idleMs / 4))),
     );
 
+    // A provider limit ends the attempt at once: OpenCode otherwise retries silently for minutes.
+    const onLimit = (detail: string) => {
+      if (end !== null) return;
+      if (!errorMessage || !LIMIT_PATTERN.test(errorMessage)) errorMessage = detail.slice(0, 2_000);
+      stop("limit");
+    };
+
     const onAbort = () => stop("aborted");
     if (abort?.aborted) onAbort();
     else abort?.addEventListener("abort", onAbort, { once: true });
@@ -199,6 +220,9 @@ export function runAttempt(
         texts.add(String(event.part.messageID ?? "default"), event.part.text);
       } else if (event?.type === "error") {
         errorMessage = JSON.stringify(event.error ?? event).slice(0, 2_000);
+      }
+      if ((event === null || LIMIT_EVENT_TYPES.has(event.type)) && LIMIT_PATTERN.test(line)) {
+        onLimit(line);
       }
       lastLine = shown;
       touch(shown);
@@ -221,6 +245,9 @@ export function runAttempt(
     child.stderr?.on("data", (chunk: string) => {
       log.write(chunk);
       stderrTail = (stderrTail + chunk).slice(-2_000);
+      for (const part of stripAnsi(chunk).split("\n")) {
+        if (LIMIT_PATTERN.test(part)) onLimit(part.trim());
+      }
       const last = stripAnsi(chunk).trim().split("\n").pop() ?? "";
       touch(last ? last.slice(0, 300) : lastLine);
     });

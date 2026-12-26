@@ -18,8 +18,8 @@ import { sharedSection } from "../runs/brief.js";
 import { classifySqlite, extractErrorLine } from "../runs/errors.js";
 import { classifyFailure, limitEvidence, ModelState } from "../runs/health.js";
 import { buildRunArgs, isLiveRun } from "../runs/manager.js";
-import { sharedBackendEnabled } from "../runs/shared-agents.js";
 import { isTransientError, RampGate, rampConfigFromEnv } from "../runs/ramp.js";
+import { sharedBackendEnabled } from "../runs/shared-agents.js";
 import { isProcessAlive, killProcessGroup, RunStore } from "../runs/store.js";
 import { findLowDisk, freeMbAt, type LowDisk, minFreeMb, opencodeDataDir } from "../util/disk.js";
 import {
@@ -242,7 +242,7 @@ export class PoolSupervisor {
       if (this.units.has(unitKeyOf(file))) continue;
       if (this.closedAt.get(file) === mtimeMs) continue;
       const unit = readUnitFile(file);
-      if (!unit || !unit.text.includes(this.config.marker)) {
+      if (!unit?.text.includes(this.config.marker)) {
         this.closedAt.set(file, mtimeMs);
         continue;
       }
@@ -814,6 +814,22 @@ export class PoolSupervisor {
     );
   }
 
+  /** Every lane is out of usage: the unit fails now with the blocks, instead of waiting for a reset. */
+  private failOutOfUsage(unit: UnitRecord, now: number): void {
+    const blocks = this.lanes
+      .map((lane) => this.models.usageBlock(lane.model))
+      .filter((block) => block !== null);
+    unit.state = "failed";
+    unit.finished = now;
+    unit.errorKind = "out_of_usage";
+    unit.error = `out_of_usage: ${blocks.map((block) => `${block.model} until ${block.until}`).join("; ")}`;
+    unit.errorRaw = blocks
+      .map((block) => block.excerpt)
+      .join(" | ")
+      .slice(0, 800);
+    this.save(unit);
+  }
+
   private limitHit(unit: UnitRecord, now: number): void {
     const lane = this.lanes.find((entry) => entry.name === unit.lane);
     if (lane) {
@@ -869,6 +885,7 @@ export class PoolSupervisor {
       if (external.length + this.running().length >= max) return;
       const eligible = this.lanes.filter((lane) => {
         if (prefs.blocked_models.includes(lane.model)) return false;
+        if (this.models.usageBlock(lane.model)) return false;
         const cap = prefs.max_parallel[lane.model];
         const count =
           external.filter((record) => record.model === lane.model).length +
@@ -881,6 +898,10 @@ export class PoolSupervisor {
       });
       const healthy = eligible.filter((lane) => !this.models.cooling(lane.model, now));
       const lane = pickLane(healthy.length ? healthy : eligible, busy, now);
+      if (!lane && this.lanes.every((entry) => this.models.usageBlock(entry.model))) {
+        this.failOutOfUsage(unit, now);
+        continue;
+      }
       if (!lane) return;
       if (fs.existsSync(unitPaths(this.config.poolDir, unit.key).abort)) {
         unit.error = "aborted";

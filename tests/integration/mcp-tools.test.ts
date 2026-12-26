@@ -17,7 +17,13 @@ import { RunStore } from "../../src/runs/store.js";
 import { createLogger } from "../../src/util/logger.js";
 
 const FAKE = new URL("../helpers/fake-opencode-cli.mjs", import.meta.url).pathname;
-const ENV_KEYS = ["FAKE_MODE", "FAKE_DELAY_MS", "CLAUDE_OPENCODE_FAVOURITES"] as const;
+const ENV_KEYS = [
+  "FAKE_MODE",
+  "FAKE_DELAY_MS",
+  "CLAUDE_OPENCODE_FAVOURITES",
+  "CLAUDE_OPENCODE_TOOLS",
+  "CLAUDE_OPENCODE_MIN_FREE_MB",
+] as const;
 const saved: Record<string, string | undefined> = {};
 const dirs: string[] = [];
 
@@ -68,6 +74,9 @@ afterAll(() => {
 beforeEach(async () => {
   process.env.FAKE_MODE = "reply";
   process.env.FAKE_DELAY_MS = "50";
+  process.env.CLAUDE_OPENCODE_TOOLS = "all";
+  // The disk floor protects real runs; the suite runs on a nearly full root disk and must not hit it.
+  process.env.CLAUDE_OPENCODE_MIN_FREE_MB = "0";
   root = tempDir("cop-int-");
   process.env.CLAUDE_OPENCODE_FAVOURITES = path.join(root, "favourites.json");
   workdir = path.join(root, "project");
@@ -368,8 +377,12 @@ describe("worktree tools", () => {
 
 /** Two Claude sessions: each with its own MCP server and owner, sharing one runs directory. */
 describe("two Claude sessions on one runs directory", () => {
-  const SESSION_A = { CLAUDE_OPENCODE_OWNER: "session-a", CLAUDE_OPENCODE_LABEL: "lane-a" };
-  const SESSION_B = { CLAUDE_OPENCODE_OWNER: "session-b", CLAUDE_OPENCODE_LABEL: "lane-b" };
+  const SESSION_A = {
+    CLAUDE_OPENCODE_OWNER: "session-a",
+    CLAUDE_OPENCODE_LABEL: "lane-a",
+    CLAUDE_OPENCODE_TOOLS: "all",
+    CLAUDE_OPENCODE_MIN_FREE_MB: "0",
+  };
 
   async function openSession(runsDir: string, env: Record<string, string>) {
     const logger = createLogger({

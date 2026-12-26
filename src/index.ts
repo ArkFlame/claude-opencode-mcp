@@ -3,12 +3,11 @@ import path from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { Command } from "commander";
 import { runInit } from "./cli/init.js";
-import { loadConfig } from "./config/config.js";
+import { DEFAULT_CONFIG, loadConfig } from "./config/config.js";
 import { runEventsCommand } from "./events/follow.js";
 import { createMcpServer, SERVER_VERSION } from "./mcp/server.js";
 import { OpenCodeManager } from "./opencode/manager.js";
 import { SessionRegistry } from "./opencode/sessions.js";
-import { prepareRun } from "./opencode/setup.js";
 import { RunManager } from "./runs/manager.js";
 import { resolveRunSettings } from "./runs/settings.js";
 import { RunStore } from "./runs/store.js";
@@ -19,15 +18,16 @@ async function runServer(): Promise<void> {
   const env = process.env;
   const stateDir = stateDirectory();
 
+  // A broken configuration file must not stop the server answering: defaults apply, and the
+  // error is logged (and shown by whoami) instead of the MCP host seeing "Connection closed".
   let globalConfig: Awaited<ReturnType<typeof loadConfig>>["config"];
   try {
     globalConfig = (await loadConfig({ env })).config;
   } catch (error) {
-    logger.error("failed to load configuration", {
+    logger.error("failed to load configuration; using defaults", {
       error: error instanceof Error ? error.message : String(error),
     });
-    process.exitCode = 1;
-    return;
+    globalConfig = DEFAULT_CONFIG;
   }
 
   const registry = new SessionRegistry(path.join(stateDir, "sessions.json"), logger);
@@ -39,7 +39,13 @@ async function runServer(): Promise<void> {
     logger,
   });
   // Reap runs left behind by a previous server (crash, kill -9) before accepting work.
-  runs.start();
+  try {
+    runs.start();
+  } catch (error) {
+    logger.error("run reaper not started", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
   const server = createMcpServer({
     logger,
     manager,
@@ -92,20 +98,8 @@ async function runServer(): Promise<void> {
     manager.killAllSync();
   });
 
-  if (globalConfig.opencode.autoStart && !globalConfig.opencode.url) {
-    setImmediate(() => {
-      void (async () => {
-        try {
-          await prepareRun({ manager, logger, env, globalConfig }, {});
-          logger.info("warmed up OpenCode for the default workspace");
-        } catch (error) {
-          logger.debug("OpenCode warmup skipped", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      })();
-    });
-  }
+  // OpenCode servers start on first use (prepareRun), never at launch: a session that delegates
+  // nothing spawns no server. opencode.autoStart keeps its meaning of "start on first use".
 }
 
 async function main(): Promise<void> {
