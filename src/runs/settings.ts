@@ -13,11 +13,26 @@ export interface RunSettings {
   /** Where maxParallel came from: "env:CLAUDE_OPENCODE_MAX_PARALLEL", "config" or "default". */
   maxParallelSource: string;
   retry: boolean;
+  /** Ordered models a run moves to when its model is out of usage or rate-limited (1.9.0+). */
+  fallbackModels: string[];
   headerFile: string | null;
   /** Empty means: the parent directory of the repository (holds sibling *-wt dirs). */
   allowedRoots: string[];
   runsDir: string;
   binary: string;
+}
+
+/** Comma-separated model ids; unset keeps the default, an empty value disables the list. */
+export function parseModelList(raw: string | undefined, fallback: string[]): string[] {
+  if (raw === undefined) return [...fallback];
+  return [
+    ...new Set(
+      raw
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter(Boolean),
+    ),
+  ];
 }
 
 function envInt(env: NodeJS.ProcessEnv, name: string, min: number, max: number): number | null {
@@ -42,6 +57,9 @@ export function defaultRunsDir(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /** Merge config file values with environment overrides (env wins). */
+/** Used when CLAUDE_OPENCODE_FALLBACK_MODELS is unset. Only listed models ever receive a fallback run. */
+export const DEFAULT_FALLBACK_MODELS = ["opencode/deepseek-v4.1-flash-free", "openai/gpt-6-luna"];
+
 export function resolveRunSettings(
   config: ResolvedConfig,
   env: NodeJS.ProcessEnv = process.env,
@@ -77,6 +95,7 @@ export function resolveRunSettings(
     maxParallel,
     maxParallelSource,
     retry: runs.retry,
+    fallbackModels: parseModelList(env.CLAUDE_OPENCODE_FALLBACK_MODELS, DEFAULT_FALLBACK_MODELS),
     headerFile: headerRaw ? path.resolve(headerRaw) : null,
     allowedRoots,
     runsDir: defaultRunsDir(env),

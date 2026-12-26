@@ -49,7 +49,8 @@ function record(id: string, status: RunRecord["status"], created: number): RunRe
 // The cache only trusts a file older than the racy window, so tests that expect a cache hit wait it out.
 const RACY_WAIT_MS = 2_100;
 
-const statusOf = (store: RunStore, id: string) => store.list().find((entry) => entry.id === id)?.status;
+const statusOf = (store: RunStore, id: string) =>
+  store.list().find((entry) => entry.id === id)?.status;
 
 describe("RunStore cache", () => {
   it("returns the same records as a fresh parse, newest first, as copies", () => {

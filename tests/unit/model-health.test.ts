@@ -112,7 +112,7 @@ describe("persisted model state", () => {
     const models = state();
     models.setPrefs({ preferred_models: ["p/a", "p/b"], max_parallel: { "p/a": 2 } });
     models.setPrefs({ blocked_models: ["p/a"], default_model: "p/c", global_max_parallel: 3 });
-    models.record("p/b", false, "quota", 1_000);
+    models.record("p/b", false, "HTTP 429 Too Many Requests", 1_000);
     expect(models.select("p/c", ["p/a", "p/b", "p/c"], 2_000)).toMatchObject({ model: "p/c" });
     expect(models.select("p/c", ["p/a", "p/b", "p/c"], 2_000).note).toContain("fallback");
     expect(models.select("p/c", null, 62_000)).toEqual({ model: "p/b", note: null });

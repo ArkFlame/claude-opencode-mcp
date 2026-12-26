@@ -273,14 +273,14 @@ describe("provider limits", () => {
       },
     );
     supervisor.tick();
-    ops.end("a", 1, "Error: usage limit reached\n");
+    ops.end("a", 1, "Error: HTTP 429 Too Many Requests, rate limit exceeded\n");
     supervisor.tick();
     expect(supervisor.unit("a")?.state).toBe("queued");
     expect(supervisor.unit("a")?.limitHits).toBe(1);
     const lane = readPoolState(config.poolDir)?.lanes[0];
     expect(lane?.effective_cap).toBe(1);
     expect(lane?.backoff_until).toBe(START + 60_000);
-    expect(lane?.last_limit_evidence).toContain("usage limit reached");
+    expect(lane?.last_limit_evidence).toContain("HTTP 429");
     const view = buildPoolStatus(config.poolDir, START);
     expect(view.lanes[0]?.backing_off_until_iso).toBe(new Date(START + 60_000).toISOString());
     expect(view.lanes[0]?.backing_off_seconds).toBe(60);

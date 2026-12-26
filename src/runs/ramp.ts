@@ -119,7 +119,10 @@ export class RampGate {
    * Infinity when only a freed slot can help.
    */
   admitAt(now: number, active: number, max: number): number | null {
-    if (active === 0) this.epoch = now;
+    // The clock starts at the first request, not only when this process sees no live run: runs of
+    // other sessions count as active, so a busy shared runs directory would otherwise hold the cap at
+    // its cold-start value forever.
+    if (active === 0 || this.epoch === null) this.epoch = now;
     if (active >= max) return Number.POSITIVE_INFINITY;
     if (now < this.pausedUntil) return this.pausedUntil;
     if (this.config.intervalMs <= 0) return null;

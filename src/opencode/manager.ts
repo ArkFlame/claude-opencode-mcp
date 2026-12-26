@@ -88,6 +88,14 @@ function mergeInlineConfig(
   return JSON.stringify(deepMerge(base, { agent: agentConfig }));
 }
 
+const IDLE_CHECK_MS = 60_000;
+
+/** Idle OpenCode servers stop after CLAUDE_OPENCODE_SERVER_IDLE_MINUTES (default 10). */
+export function idleServerMs(env: NodeJS.ProcessEnv): number {
+  const minutes = Number(env.CLAUDE_OPENCODE_SERVER_IDLE_MINUTES);
+  return (Number.isFinite(minutes) && minutes > 0 ? minutes : 10) * 60_000;
+}
+
 export class OpenCodeManager {
   private readonly servers = new Map<string, ServerRecord>();
   /** Every spawned child, tracked from creation so shutdown can always kill it. */
@@ -98,11 +106,30 @@ export class OpenCodeManager {
   private readonly env: NodeJS.ProcessEnv;
   private readonly resolver: BinaryResolver;
   private stopping = false;
+  private idleTimer: NodeJS.Timeout | null = null;
 
   constructor(options: OpenCodeManagerOptions) {
     this.logger = options.logger;
     this.env = options.env ?? process.env;
     this.resolver = new BinaryResolver(options.binaryOptions ?? {});
+    // Servers that nobody has used for a while are stopped, so an idle bridge holds no OpenCode process.
+    this.idleTimer = setInterval(() => void this.stopIdle(), IDLE_CHECK_MS);
+    this.idleTimer.unref();
+  }
+
+  /** Stop servers with no active run and no use for IDLE_SERVER_MS. Returns how many were stopped. */
+  async stopIdle(now = Date.now()): Promise<number> {
+    const idle = [...this.servers.values()].filter(
+      (record) =>
+        !record.external &&
+        record.activeRuns === 0 &&
+        now - record.lastUsedAt >= idleServerMs(this.env),
+    );
+    for (const record of idle) {
+      this.logger.info("stopping idle OpenCode server", { cwd: record.cwd });
+      await this.stop(record.key);
+    }
+    return idle.length;
   }
 
   resolveAuth(config: ResolvedConfig): AuthCredentials | null {
@@ -625,6 +652,8 @@ export class OpenCodeManager {
   }
 
   async stopAll(): Promise<void> {
+    if (this.idleTimer) clearInterval(this.idleTimer);
+    this.idleTimer = null;
     this.stopping = true;
     const keys = [...this.servers.keys()];
     await Promise.allSettled(keys.map((key) => this.stop(key)));

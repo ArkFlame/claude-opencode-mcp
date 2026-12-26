@@ -13,6 +13,7 @@ import {
   validateReadPaths,
 } from "../../runs/brief.js";
 import { favouritesPath, readFavourites } from "../../runs/favourites.js";
+import { type ModelPrefs, modelUsable } from "../../runs/health.js";
 import { DEFAULT_QUEUE_TTL_MS, slotsView, summaryLine } from "../../runs/manager.js";
 import { listModels } from "../../runs/models.js";
 import { assertRunName } from "../../runs/names.js";
@@ -114,6 +115,13 @@ export function registerDelegateTask(server: McpServer, ctx: AppContext): void {
           .describe(
             'Provider for a partial model name, e.g. provider "commandcode" with model "deepseek". Ambiguous or unknown matches are errors listing the candidates.',
           ),
+        fallback_models: z
+          .array(z.string().max(200))
+          .max(10)
+          .optional()
+          .describe(
+            "Ordered full model ids (provider/model) to switch to when the model is out of usage or rate-limited, in the same worktree. Default: CLAUDE_OPENCODE_FALLBACK_MODELS. Models out of usage are skipped; [] disables switching.",
+          ),
         read_paths: z
           .array(z.string().max(4_096))
           .max(20)
@@ -195,6 +203,35 @@ export function registerDelegateTask(server: McpServer, ctx: AppContext): void {
   );
 }
 
+/**
+ * The model a run should use: `model` when it can take work, else the first usable fallback.
+ * Refuses with the reason (out of usage until when, or rate-limited) when none is usable.
+ */
+function usableOrFallback(
+  model: string,
+  ctx: AppContext,
+  prefs: ModelPrefs,
+  fallbacks: string[],
+): { model: string; note: string | null } {
+  if (prefs.blocked_models.includes(model) || modelUsable(model, ctx.runs.models, prefs)) {
+    return { model, note: null };
+  }
+  const block = ctx.runs.models.usageBlock(model);
+  const reason = block
+    ? `out of usage until ${block.until}${block.reset_at ? ` (provider reset ${block.reset_at})` : ""}`
+    : "rate-limited";
+  const next = fallbacks.find(
+    (candidate) => candidate !== model && modelUsable(candidate, ctx.runs.models, prefs),
+  );
+  if (!next) {
+    throw new BridgeError(
+      "MODEL_NOT_AVAILABLE",
+      `${model} is ${reason} and no fallback model is usable (fallbacks: ${fallbacks.join(", ") || "none"}).`,
+    );
+  }
+  return { model: next, note: `${model} is ${reason}; using fallback ${next}` };
+}
+
 /** Queue wait: explicit queue_ttl_seconds, else timeout_seconds, else one hour. */
 function queueTtl(args: {
   queue_ttl_seconds?: number | undefined;
@@ -215,6 +252,7 @@ async function delegate(
     agent?: string | undefined;
     model?: string | undefined;
     provider?: string | undefined;
+    fallback_models?: string[] | undefined;
     read_paths?: string[] | undefined;
     header?: boolean | undefined;
     allow_shared_cwd?: boolean | undefined;
@@ -261,9 +299,13 @@ async function delegate(
   const requestedModel = args.model?.trim() || null;
   const listed = await listModels(settings.binary);
   const prefs = ctx.runs.models.prefs();
+  const fallbackModels = args.fallback_models ?? settings.fallbackModels;
+  // An explicit model that is out of usage (or rate-limited) starts on the first usable fallback.
+  const pre = requestedModel ? usableOrFallback(requestedModel, ctx, prefs, fallbackModels) : null;
+  let selector = pre?.model ?? requestedModel;
   const route = () =>
     chooseModel({
-      selector: requestedModel,
+      selector,
       provider: args.provider,
       listed,
       favourites: readFavourites(favouritesPath(ctx.env)),
@@ -271,10 +313,32 @@ async function delegate(
       state: ctx.runs.models,
     });
   // Probe the routed model with one message (OPENCODE_MCP_PROBE_TIMEOUT_MS, default 30 s; `opencode run` boots the full user config, which alone can take 8 s) before launching; a dead favourite is cooled and the next one is used.
-  const resolved =
-    ctx.env.OPENCODE_MCP_PROBE === "0"
-      ? route()
-      : await chooseProbed(route, ctx.runs.models, cliProbe(settings.binary ?? "opencode", probeTimeoutMs(ctx.env)));
+  const probe = cliProbe(settings.binary ?? "opencode", probeTimeoutMs(ctx.env));
+  let routed: { model: string; note: string | null };
+  let probeNote: string | null = null;
+  // A probe that finds the selected model out of usage (the probe records the block) moves the
+  // selection to the next usable fallback and probes that one. Stops when nothing else is usable.
+  for (;;) {
+    try {
+      routed =
+        ctx.env.OPENCODE_MCP_PROBE === "0"
+          ? route()
+          : await chooseProbed(route, ctx.runs.models, probe);
+      break;
+    } catch (error) {
+      if (!selector || !ctx.runs.models.usageBlock(selector)) throw error;
+      const alt = usableOrFallback(selector, ctx, prefs, fallbackModels);
+      if (alt.model === selector) throw error;
+      probeNote = [probeNote, alt.note].filter(Boolean).join("; ");
+      selector = alt.model;
+    }
+  }
+  // A routed model that went out of usage while probing is replaced the same way.
+  const post = usableOrFallback(routed.model, ctx, prefs, fallbackModels);
+  const resolved = {
+    model: post.model,
+    note: [pre?.note, probeNote, routed.note, post.note].filter(Boolean).join("; ") || null,
+  };
   if (prefs.blocked_models.includes(resolved.model))
     throw new BridgeError("INVALID_ARGUMENT", `Model is blocked: ${resolved.model}`);
 
@@ -307,6 +371,7 @@ async function delegate(
     timeoutMs,
     idleMs: args.idle_timeout_seconds ? args.idle_timeout_seconds * 1000 : settings.idleMs,
     queueTtlMs: queueTtl(args),
+    fallbackModels,
   });
   ctx.logger.info("run queued", {
     request_id: requestIdValue,
@@ -327,7 +392,6 @@ async function delegate(
   const records = ctx.runs.reconcile();
   const slots = slotsView(records, ctx.runs.queuedCount(), ctx.runs.slotSettings);
   const running = slots.running;
-  const queued = slots.queued;
   const maxParallel = slots.max;
   const position = ctx.runs.queuePosition(record.id);
   const refillHint =
@@ -376,6 +440,6 @@ async function delegate(
 }
 
 function probeTimeoutMs(env: Record<string, string | undefined>) {
-  const value = Number(env.OPENCODE_MCP_PROBE_TIMEOUT_MS)
-  return Number.isFinite(value) && value >= 1000 ? value : 30_000
+  const value = Number(env.OPENCODE_MCP_PROBE_TIMEOUT_MS);
+  return Number.isFinite(value) && value >= 1000 ? value : 30_000;
 }

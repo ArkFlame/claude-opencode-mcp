@@ -182,3 +182,7 @@ auto-started servers, never for external URLs.
 | `CLAUDE_OPENCODE_STATE_DIR` | Where sessions and logs are stored. |
 | `CLAUDE_OPENCODE_LOG` | `debug`, `info`, `warn`, `error` or `silent`. |
 | `CLAUDE_PROJECT_DIR` | Set by Claude Code; used as the default workspace. |
+| `CLAUDE_OPENCODE_TOOLS` | Which MCP tools are listed. Unset or `core` lists the 14 everyday tools (delegate, watch, stop, models); `all` lists all 34; a comma list adds named tools to core. |
+| `CLAUDE_OPENCODE_FALLBACK_MODELS` | Ordered models a run moves to when its model is out of usage or rate-limited, e.g. `opencode/hy4-flash-free,openai/gpt-6-luna`. Unset uses the built-in list (`opencode/deepseek-v4.1-flash-free`, `openai/gpt-6-luna`); empty disables fallback. A paid model runs only when it is in this list. |
+| `CLAUDE_OPENCODE_SERVER_IDLE_MINUTES` | An OpenCode server with no active run and no use for this long is stopped (default 10). |
+| `CLAUDE_OPENCODE_MIN_FREE_MB` | Free space floor on the run's disk below which new runs are refused (default 1024). |
